@@ -108,13 +108,13 @@
     "typescript": "^7.0.2"
   },
   "devDependencies": {
-    "oxfmt": "^0.80.0",
-    "oxlint": "^1.95.0",
-    "tsdown": "^0.23.7",
-    "turbo": "^2.11.13"
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "tsdown": "^0.23.10",
+    "turbo": "^2.11.14"
   },
   "engines": {
     "node": ">=22.19.0"
   },
-  "packageManager": "pnpm@12.23.0"
+  "packageManager": "pnpm@12.29.0"
 }

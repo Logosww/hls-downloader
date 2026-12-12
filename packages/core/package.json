@@ -26,7 +26,7 @@
     "@hls-downloader/shared": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6"
+    "@types/node": "^26.6.12"
   },
   "engines": {
     "node": ">=22.19.0"
