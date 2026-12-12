@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { canonicalMp4 } from './fixtures/mp4';
 import { timelineCases, timelineRoutes } from './fixtures/timeline';
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { HlsDownloader } from '../packages/core/src/index';
 import { NodeAdapter } from '../packages/adapters/src/node/index';
 import { BrowserAdapter } from '../packages/adapters/src/browser/index';
-import { exportChapters } from '../packages/shared/src/index';
+import { exportChapters, type HlsDownloadProgress } from '../packages/shared/src/index';
 import { startFixtureServer, sendText, sendBytes } from './fixtures/http-server';
 import { shiftTsTimestamps } from './fixtures/continuous-ts';
 const dir = mkdtempSync(join(tmpdir(), 'hls-engine-sdk-'));
@@ -80,6 +80,230 @@ for (const [name, adapter] of [
   ['browser', BrowserAdapter],
 ] as const) {
   describe(name, () => {
+    it('samples an out-of-order window before commit and waits for writable close', async () => {
+      const a = media('ts/segment-00.ts'),
+        b = media('ts/segment-01.ts');
+      const gate = Promise.withResolvers<void>();
+      const f = await startFixtureServer({
+        '/media.m3u8': (_, res) => sendText(res, media('ts/media.m3u8').toString()),
+        '/segment-00.ts': async (_, res) => {
+          await gate.promise;
+          await sendBytes(res, a);
+        },
+        '/segment-01.ts': (_, res) => sendBytes(res, b),
+      });
+      const samples: HlsDownloadProgress[] = [];
+      let closed = false,
+        size = 0;
+      const downloader = new HlsDownloader({ adapter });
+      try {
+        const pending = downloader.downloadToWritable(
+          {
+            url: f.origin + '/media.m3u8?secret=hidden',
+            operationId: 'window',
+            headers: { Authorization: 'private-token' },
+            downloadConcurrency: 2,
+            progressIntervalMs: 10,
+            onProgress(p) {
+              samples.push(p);
+              if (p.phase === 'preparing') throw Error('ignored observer failure');
+            },
+          },
+          new WritableStream<Uint8Array>({
+            write(chunk) {
+              size += chunk.length;
+            },
+            async close() {
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              expect(samples.some((p) => p.phase === 'completed')).toBe(false);
+              closed = true;
+            },
+          }),
+        );
+        try {
+          await vi.waitFor(
+            () => expect(samples.some((p) => p.engine?.downloads.ready === 1)).toBe(true),
+            { timeout: 3000 },
+          );
+        } finally {
+          gate.resolve();
+        }
+        const { report } = await pending;
+        expect(closed).toBe(true);
+        expect(samples.find((p) => p.engine?.downloads.ready === 1)).toMatchObject({
+          operationId: 'window',
+          receivedBytes: String(b.length),
+          activeRequests: 1,
+          downloadedBytes: '0',
+          committedBytes: '0',
+          engine: {
+            scope: 'session',
+            downloads: {
+              inFlight: 1,
+              ready: 1,
+              bufferedBytes: String(b.length),
+              reservedBytes: String(32 * 1024 * 1024),
+            },
+          },
+        });
+        expect(samples.filter((p) => p.phase === 'completed')).toHaveLength(1);
+        const bytes = String(a.length + b.length);
+        expect(samples.at(-1)).toMatchObject({
+          phase: 'completed',
+          activeRequests: 0,
+          receivedBytes: bytes,
+          downloadedBytes: bytes,
+          committedBytes: bytes,
+          mapBytes: '0',
+          engine: {
+            inputs: report!.inputs,
+            downloads: report!.downloads,
+            bytesWritten: String(size),
+          },
+        });
+        expect(report!.downloads).toMatchObject({
+          inFlight: 0,
+          ready: 0,
+          reservedBytes: '0',
+          bufferedBytes: '0',
+        });
+        expect(BigInt(report!.downloads.peakBufferedBytes)).toBeGreaterThanOrEqual(
+          BigInt(b.length),
+        );
+        expect(JSON.stringify(samples)).not.toMatch(/hidden|private-token|segment-00/);
+      } finally {
+        gate.resolve();
+        await f.close();
+      }
+    });
+
+    it('isolates parallel operations and counts full Range responses and retries', async () => {
+      const data = media('byterange/media.ts');
+      const f = await startFixtureServer({
+        '/media.m3u8': (_, res) => sendText(res, media('byterange/media.m3u8').toString()),
+        '/media.ts': (req, res) => {
+          if (req.attempt === 1) {
+            res.writeHead(503).end();
+            return;
+          }
+          return sendBytes(res, data);
+        },
+      });
+      try {
+        const dl = new HlsDownloader({ adapter });
+        const results = await Promise.all(
+          ['a', 'b'].map(async (operationId) => {
+            const samples: HlsDownloadProgress[] = [];
+            const result = await dl.downloadToStream(
+              {
+                operationId,
+                url: f.origin + '/media.m3u8',
+                downloadConcurrency: 1,
+                maxRetry: 2,
+                onProgress: (p) => samples.push(p),
+              },
+              () => {},
+            );
+            expect(samples.every((p) => p.operationId === operationId)).toBe(true);
+            expect(result.report!.downloads).toEqual({
+              inFlight: 0,
+              ready: 0,
+              reservedBytes: '0',
+              bufferedBytes: '0',
+              peakBufferedBytes: '0',
+            });
+            expect(samples.at(-1)).toMatchObject({
+              phase: 'completed',
+              activeRequests: 0,
+              receivedBytes: String(2 * data.length),
+              downloadedBytes: String(data.length),
+              committedBytes: String(data.length),
+              estimatedTotalBytes: String(data.length),
+            });
+            return samples.at(-1)!.retryCount;
+          }),
+        );
+        expect(results.sort()).toEqual([0, 1]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it('reports the original input at each commit and counts the shared MAP once', async () => {
+      const a = media('fmp4/segment-00.m4s'),
+        b = media('fmp4/segment-01.m4s'),
+        init = media('fmp4/init.mp4');
+      const f = await startFixtureServer({
+        '/media.m3u8': (_, res) => sendText(res, media('fmp4/media.m3u8').toString()),
+        '/init.mp4': (_, res) => sendBytes(res, init),
+        '/segment-00.m4s': (_, res) => sendBytes(res, a),
+        '/segment-01.m4s': (_, res) => sendBytes(res, b),
+      });
+      try {
+        const commits: string[] = [];
+        const samples: HlsDownloadProgress[] = [];
+        const { report } = await new HlsDownloader({ adapter }).startRecording({
+          url: f.origin + '/media.m3u8',
+          output: { type: 'writable', writable: new WritableStream() },
+          onEvent(e) {
+            if (e.type === 'progress') commits.push(e.input.committedBytes);
+          },
+          onProgress: (p) => samples.push(p),
+        }).result;
+        const bytes = String(a.length + b.length);
+        expect(commits).toEqual([String(a.length), bytes]);
+        expect(report.inputs[0]).toMatchObject({
+          downloadedBytes: bytes,
+          committedBytes: bytes,
+          mapBytes: String(init.length),
+        });
+        expect(samples.at(-1)).toMatchObject({
+          phase: 'completed',
+          receivedBytes: String(a.length + b.length + init.length),
+          mapBytes: String(init.length),
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    it.each(['cancelled', 'failed'])('stops sampling after a %s write', async (phase) => {
+      const f = await fixture();
+      const samples: HlsDownloadProgress[] = [];
+      const controller = new AbortController();
+      try {
+        const pending = new HlsDownloader({ adapter }).downloadToWritable(
+          {
+            url: f.url,
+            signal: controller.signal,
+            progressIntervalMs: 5,
+            onProgress: (p) => samples.push(p),
+          },
+          new WritableStream({
+            async write() {
+              await new Promise((resolve) => setTimeout(resolve, 30));
+              if (phase === 'cancelled') controller.abort();
+              else throw Error('sink failure');
+            },
+          }),
+        );
+        await expect(pending).rejects.toMatchObject({
+          code: phase === 'cancelled' ? 'ABORTED' : 'OUTPUT_WRITE_FAILED',
+        });
+        const last = samples.at(-1)!;
+        expect(last).toMatchObject({
+          phase,
+          activeRequests: 0,
+          engine: { downloads: { inFlight: 0, ready: 0, reservedBytes: '0', bufferedBytes: '0' } },
+        });
+        expect(BigInt(last.downloadedBytes)).toBeGreaterThan(0n);
+        expect(BigInt(last.committedBytes)).toBeLessThanOrEqual(BigInt(last.downloadedBytes));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(samples.at(-1)).toBe(last);
+      } finally {
+        await f.close();
+      }
+    });
     it('bounds concurrent downloads, honors global defaults and preserves ordered output', async () => {
       let active = 0,
         peak = 0;
@@ -251,7 +475,14 @@ for (const [name, adapter] of [
         const opts = { url: f.url, filename: output(), maxRetry: 0 };
         await expect(dl.download(opts)).rejects.toMatchObject({ code: 'UNSUPPORTED_ENCRYPTION' });
         const result = await dl.download({ ...opts, decryption: { experimentalGcm: true } });
-        expect(result.report?.inputs[0]?.committed).toBe('2');
+        const encryptedBytes = String(
+          media('ts/segment-00.ts').length + media('ts/segment-01.ts').length + 64,
+        );
+        expect(result.report?.inputs[0]).toMatchObject({
+          committed: '2',
+          downloadedBytes: encryptedBytes,
+          committedBytes: encryptedBytes,
+        });
         if ('blobURL' in result) URL.revokeObjectURL(result.blobURL);
       } finally {
         await f.close();
@@ -358,7 +589,20 @@ it('schema-2 completed recovery succeeds offline and does not overwrite unrelate
       .schema_version,
   ).toBe(2);
   await f.close();
-  const resumed = await dl.download(opts);
+  const samples: HlsDownloadProgress[] = [];
+  const resumed = await dl.download({ ...opts, onProgress: (p) => samples.push(p) });
+  expect(samples.at(-1)).toMatchObject({
+    phase: 'completed',
+    receivedBytes: '0',
+    downloadedBytes: '0',
+    committedBytes: '0',
+    engine: { bytesWritten: String(before.length) },
+  });
+  expect(resumed.report!.inputs[0]).toMatchObject({
+    committed: '2',
+    downloadedBytes: '0',
+    committedBytes: '0',
+  });
   expect(resumed.filePath).toBe(result.filePath);
   expect(readFileSync(result.filePath)).toEqual(before);
   writeFileSync(result.filePath, Buffer.from('unrelated'));

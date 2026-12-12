@@ -1,3 +1,4 @@
+import { inspect } from '../inspect';
 import { credentialHeaders, originSet } from '../credential-origins';
 import { finiteEngine } from '../engine';
 import { runMultiTrack, multiTrackCapabilities } from '../multitrack';
@@ -12,11 +13,17 @@ import { timelineProfile, validateTimeline } from '../timeline';
 import { parseMediaMetadata, decryptionProfile } from '../keyed';
 import { resolveMedia } from '../renditions';
 import { withOperation, exportSubtitles } from '../prepared';
-import { query_capability_browser, BrowserRecording, parse_media_playlist_browser } from './wasm';
+import {
+  probe_browser,
+  query_capability_browser,
+  BrowserRecording,
+  parse_media_playlist_browser,
+} from './wasm';
 import { Parser } from 'm3u8-parser';
 import {
   createAdapter,
   emitAdapterEvent,
+  getDownloadProgress,
   getAdapterGlobalOptionsFromInternal,
   HlsDownloaderEvent,
   stripContext,
@@ -307,6 +314,8 @@ const download: HlsDownloaderBrowserAdapter['download'] = async function (
     { type: 'blob', maxBytes, format: 'fmp4' },
     browserRecordingBridge,
   );
+  const progress = getDownloadProgress(options);
+  if (progress) progress.phase = 'transcoding';
   const result = await transcodeMedia({
     blob: prepared.blob!,
     transcode: browserTranscode,
@@ -512,6 +521,20 @@ const downloadSubtitleOutputs: NonNullable<HlsDownloaderBrowserAdapter['download
 
 const browserAdapter: HlsDownloaderBrowserAdapter = createAdapter({
   name: 'BrowserAdapter',
+  async inspect(options) {
+    const globals = getAdapterGlobalOptionsFromInternal<BrowserGlobalOptions>(this, options);
+    return inspect(
+      this,
+      {
+        ...options,
+        headers: options.headers ?? globals?.download?.headers,
+        signal: options.signal ?? globals?.download?.signal,
+        maxRetry: options.maxRetry ?? globals?.download?.maxRetry,
+      },
+      () => mergeFetchOptions(globals, options).browserRequest,
+      probe_browser,
+    );
+  },
   async queryCapability(query) {
     await ensureWasm();
     return checkRecording(query_capability_browser(JSON.stringify(query)));

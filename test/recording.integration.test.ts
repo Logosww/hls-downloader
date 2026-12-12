@@ -111,7 +111,13 @@ for (const c of profiles)
         execFileSync('ffmpeg', ['-v', 'error', '-xerror', '-i', path, '-f', 'null', '-'], {
           stdio: 'pipe',
         });
-        const { peaks, ...stableReport } = result.report;
+        const { peaks, downloads, ...stableReport } = result.report;
+        expect(downloads).toMatchObject({
+          inFlight: 0,
+          ready: 0,
+          bufferedBytes: '0',
+          reservedBytes: '0',
+        });
         expect(BigInt(peaks.queuedDescriptors)).toBeLessThanOrEqual(128n);
         results.push({
           hash: createHash('sha256').update(bytes).digest('hex'),
@@ -674,13 +680,19 @@ for (const [name, adapter] of [
     const server = await startFixtureServer(timelineRoutes(clear));
     try {
       for (const action of ['resume', 'stop'] as const) {
+        const samples: import('../packages/shared/src').HlsDownloadProgress[] = [];
         const s = new HlsDownloader({ adapter }).startRecording({
+          onProgress: (p) => samples.push(p),
+          progressIntervalMs: 5,
           url: server.origin + '/master.m3u8',
           output: { type: 'writable', writable: new WritableStream() },
         });
         await s.pause();
-        await new Promise((r) => setTimeout(r, 30));
+        const requests = server.requests.length;
+        await new Promise((r) => setTimeout(r, 50));
         expect(s.state).toBe('paused');
+        expect(samples.at(-1)).toMatchObject({ phase: 'paused', engine: { scope: 'session' } });
+        expect(server.requests.length).toBe(requests);
         await s[action]();
         await s.result;
         expect(s.state).toBe('completed');

@@ -363,9 +363,67 @@ document.querySelector('#save').addEventListener('click', async () => {
 document.querySelector('#cancel').addEventListener('click', () => controller.abort());
 ```
 
+## Inspect a download
+
+`inspect(options: HlsInspectOptions)` returns a `Promise<HlsInspection>`. By default it fetches only the playlists needed for the selected variant and audio. Use `probe: 'minimal'` to read initialization data and media from the start of each snapshot. Inspection never refreshes a live playlist, opens an output or emits download progress. A later download starts with fresh counters.
+
+```ts
+const manifest = await downloader.inspect({ url });
+console.log(manifest.masters, manifest.inputs);
+
+const result = await downloader.inspect({
+  url,
+  probe: 'minimal',
+  probeLimits: { maxResourceReads: 4, maxTotalBytes: 8 * 1024 * 1024 },
+  output: 'writable',
+  timeoutMs: 10_000,
+});
+for (const input of result.probe!.inputs) {
+  console.log(input.inputId, input.stopReason, input.tracks);
+}
+console.log(result.plan.capability, result.transport);
+```
+
+- `masters` lists the variants, selected index and renditions at each master. `inputs` describes each selected snapshot, including its duration in seconds, segment and GAP counts, mode and declared encryption methods. Use `variant` and `audio` as for downloads. To select multiple external inputs, pass `audioTracks` with unique public IDs and choose `embeddedAudio` (`keep` or `exclude`). Leave both unset for automatic audio selection. Subtitle bodies are never fetched.
+- `estimatedTotalBytes` estimates finite media input only. `estimateBasis` identifies the sum of media ranges or an approximation from variant bandwidth and duration for a single input. Missing estimates and missing codec declarations mean unknown.
+- `probe` is absent by default. A `complete` report confirms configuration and sample evidence for selected tracks in the examined positions. A `partial` report retains evidence and a per-input `stopReason`, such as `read_limit`, `byte_limit` or `key_required`. An `unsupported` report identifies an unsupported profile. Check `issue`, `positions` and `tracks` for details. Byte counts and sequence numbers are decimal strings.
+- `plan.output` defaults to `writable` in browsers and `file-mp4` for finite Node inputs or `file-fmp4` for open Node inputs. Override `output`, `playbackTarget`, `resume` or the browser Blob capacity `maxBytes` to check a specific combination. With sufficient evidence, `plan.capability` returns the engine decision and rejection reasons. Otherwise it is `null`. A supported remux sets `transcodeRequired` to `false`. Other cases remain unknown. Check `resumeSupported` and `resumeRequirements` for recovery conditions. Later segments, key availability, timeline compatibility and actual playback still require runtime validation.
+
+### Inspection limits and credentials
+
+Requests use the configured headers, credential scope, request policy, retry settings and `signal`. Key access requires `allowKeyResolution: true`, even with a custom `decryption.keyResolver`. Existing encryption options and resource limits apply. Treat IDs and playlist labels as public metadata.
+
+- `probeLimits` defaults to 2 segment attempts and 32 descriptors per input, 8 logical resource reads and 32 MiB total, with 65,536 samples and 64 MiB of sample data per demux. Set `maxSegmentsPerInput`, `maxDescriptorsPerInput`, `maxResourceReads`, `maxTotalBytes`, `maxSamples` and `maxSampleBytes` to override them. `probe.usage` counts MAP and media bytes delivered before decryption.
+- Host limits default to `maxRequests: 32`, `maxReceivedBytes: 67108864` and `timeoutMs: 30000`. `transport` counts attempts, retries and response bytes read, including manifests, built-in HTTP keys and full Range responses. Node counts redirect hops. Browser-internal redirects and requests inside custom resolvers are opaque.
+- Host budget exhaustion rejects with `RESOURCE_LIMIT_EXCEEDED` and the limit name in `reason`. Cancellation rejects with `ABORTED`. Read, media and authentication failures reject with typed errors. Engine failures include `probeFailure` with stage, slot and error kinds.
+
+## Download progress
+
+Pass `onProgress` per operation to sample an engine-backed download, stream, multi-track export or recording. Sampling is off by default. `progressIntervalMs` accepts a positive integer up to 2147483647 and defaults to 250 ms. The existing `onEvent` segment counts are unchanged.
+
+```ts
+const result = await downloader.download({
+  url,
+  progressIntervalMs: 500,
+  onProgress(p) {
+    console.log(p.operationId, p.phase, p.receivedBytes, p.committedBytes);
+    if (p.engine) console.log(p.engine.downloads.ready, p.engine.bytesWritten);
+  },
+});
+console.log(result.report?.downloads.peakBufferedBytes);
+```
+
+Once sampling starts, `HlsDownloadProgress` includes `elapsedMs` and ends with one `completed`, `cancelled` or `failed` update. Observers are never awaited. Await the operation for output completion, including writable close or transcoding. The aria2 path provides no engine samples. Byte counts are decimal strings. Use `BigInt` for arithmetic.
+
+- `receivedBytes` counts media and initialization response bodies actually read, including failed attempts and extra bytes from full Range responses. `activeRequests`, `retryCount` and `cacheHits` track active attempts, HTTP retries and host resource cache hits. Playlists, keys, subtitles and cached replays add no received bytes.
+- `downloadedBytes` counts validated media consumed in order. `committedBytes` counts logically committed input. Both use the selected range before decryption. `mapBytes` counts initialization data separately. Operation totals avoid double counting cached AAC repair attempts.
+- `speed` measures recent ordered input in bytes per second after at least 250 ms. `estimatedTotalBytes` is available for full finite downloads with explicit byte ranges for all media and no recovery. `eta` estimates remaining download seconds only with a known total and a positive rate.
+- `engine` is an optional session snapshot. `engine.inputs[]`, recording progress events and `report.inputs[]` expose the three input byte counters. On recovery they start fresh, even when segment counts and output include earlier work. `engine.bytesWritten` is absolute engine output and may change during MP4 finalization. For transcoding it measures the intermediate file or Blob.
+- `engine.downloads` shows shared prefetch slots (`inFlight`, `ready`), reserved bytes, actual ready bytes and their peak (`reservedBytes`, `bufferedBytes`, `peakBufferedBytes`). These slots count engine tasks independently of HTTP requests. Serial mode reports zeros. `report.downloads` retains the peak after the window empties, even without a callback.
+
 ## Unified Engine output
 
-All HLS download, stream, timeline and recording methods use `hls-engine 1.4.0`.
+All HLS download, stream, timeline and recording methods use `hls-engine 1.5.0`.
 Existing method names remain available. FFmpeg and WebCodecs remain the separate
 transcoding paths. Finite methods require ENDLIST on every selected input;
 `startRecording()` and `startMultiTrackRecording()` also support Live/EVENT refresh.

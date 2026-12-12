@@ -1,3 +1,4 @@
+import { createProgress } from './progress';
 import {
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
@@ -20,10 +21,12 @@ export function createRecording<O extends HlsRecordingOutput>(
   run: (
     options: HlsRecordingOptions<O>,
     host: HlsRecordingHost,
+    progress?: import('@hls-downloader/shared').DownloadProgressTracker,
   ) => Promise<{ report: HlsRecordingReport }>,
   adapterName?: string,
 ): HlsRecordingSession<O> {
   const operationId = options.operationId ?? globalThis.crypto.randomUUID();
+  const progress = createProgress(operationId, options);
   const controller = new AbortController();
   const aborted = () => new HlsDownloaderError(Code.ABORTED, 'Recording cancelled');
   let state: HlsRecordingState = 'preparing';
@@ -211,7 +214,11 @@ export function createRecording<O extends HlsRecordingOutput>(
       check();
       if (!Number.isSafeInteger(history) || history <= 0)
         throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Invalid history limit');
-      const { report } = await run({ ...options, operationId, signal: controller.signal }, host);
+      const { report } = await run(
+        { ...options, operationId, signal: controller.signal },
+        host,
+        progress,
+      );
       check();
       if (writers.size) throw failSink(new Error('Unfinished recording outputs'));
       const out = options.output;
@@ -232,10 +239,12 @@ export function createRecording<O extends HlsRecordingOutput>(
         ...(out.type === 'file' ? { filePath: out.path } : {}),
       };
       setState('completed');
+      progress?.finish();
       return response as HlsRecordingResult<O>;
     } catch (cause) {
       const error = normalizeHlsError(failure ?? cause, Code.RECORDING_FAILED);
       rejectReady(error);
+      progress?.finish(error);
       setState(error.code === Code.ABORTED ? 'cancelled' : 'failed');
       throw new HlsDownloaderError(error.code, error.message, {
         ...error,

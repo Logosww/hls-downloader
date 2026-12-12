@@ -1,7 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { timelineCases, timelineRoutes } from './fixtures/timeline';
-import { afterAll, expect, it } from 'vitest';
+import { afterAll, expect, it, vi } from 'vitest';
 import { encrypted, key, rotated } from './fixtures/subtitle';
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -652,7 +652,10 @@ it('SIGKILL resumes joint media/subtitle prefixes with stable key replay', async
         throw Error('child exited: ' + errors);
       }),
     ]);
-    expect(readFileSync(vtt + '.hls-partial', 'utf8')).toContain('Hello');
+    // The second request can be prefetched before the first subtitle commit.
+    await vi.waitFor(() => expect(readFileSync(vtt + '.hls-partial', 'utf8')).toContain('Hello'), {
+      timeout: 3000,
+    });
     child.kill('SIGKILL');
     await exited;
     block = false;

@@ -1,8 +1,9 @@
 /* tslint:disable */
 /* eslint-disable */
-export function start(): void;
 export function parse_media_playlist_browser(text: string, url: string): string;
 export function query_capability_browser(request: string): string;
+export function probe_browser(request: string, read: Function, resolve: Function, abort: Function): Promise<string>;
+export function start(): void;
 export class BrowserRecording {
   free(): void;
   run(): Promise<string>;
@@ -19,6 +20,7 @@ export interface InitOutput {
   readonly browserrecording_new: (a: number, b: number, c: any, d: any, e: any, f: any, g: any) => [number, number, number];
   readonly browserrecording_run: (a: number) => any;
   readonly parse_media_playlist_browser: (a: number, b: number, c: number, d: number) => [number, number];
+  readonly probe_browser: (a: number, b: number, c: any, d: any, e: any) => any;
   readonly query_capability_browser: (a: number, b: number) => [number, number];
   readonly start: () => void;
   readonly __wbindgen_exn_store: (a: number) => void;
@@ -29,8 +31,8 @@ export interface InitOutput {
   readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
   readonly __wbindgen_export_6: WebAssembly.Table;
   readonly __externref_table_dealloc: (a: number) => void;
-  readonly closure210_externref_shim: (a: number, b: number, c: any) => void;
-  readonly closure341_externref_shim: (a: number, b: number, c: any, d: any) => void;
+  readonly closure223_externref_shim: (a: number, b: number, c: any) => void;
+  readonly closure361_externref_shim: (a: number, b: number, c: any, d: any) => void;
   readonly __wbindgen_start: () => void;
 }
 

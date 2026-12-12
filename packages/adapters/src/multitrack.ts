@@ -1,19 +1,26 @@
 import { withAacOverlapRetry } from './aac-retry';
 import {
   createTimelineRecorder,
+  getDownloadProgress,
   getAdapterGlobalOptionsFromInternal,
   type HlsDownloaderGlobalDownloadOptions,
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
-  selectBestVariant,
   type HlsDownloaderAdapterInternal,
   type HlsMediaPlaylist,
   type HlsDownloaderBrowserOperationOptions,
 } from '@hls-downloader/shared';
 import { executeKeyed, decryptionProfile, type KeyedEngine } from './keyed';
-import { parseManifest, selectAudio, type SelectedMedia, type RequestOptions } from './renditions';
+import { type SelectedMedia, type RequestOptions } from './renditions';
 import { createSidecars } from './sidecars';
-import { readBoundedResource } from './bounded';
+import {
+  selectionReader,
+  declaredMediaBytes,
+  validateSelection,
+  type Snapshot,
+  type PreparedInputs,
+} from './selection';
+export { validateSelection } from './selection';
 import { assertActive, cancellable } from './browser/request';
 import { camelCaseReport, validateAacOverlapRepair } from './timeline';
 
@@ -29,8 +36,6 @@ import type {
   HlsMultiTrackHost,
   HlsMultiTrackReport,
   HlsMultiTrackCapabilities,
-  HlsTrackMetadata,
-  Rendition,
 } from '@hls-downloader/shared';
 
 function subtitleFingerprint(segment: HlsMediaPlaylist['segments'][number]): string {
@@ -85,6 +90,13 @@ const emptyReport = (): HlsMultiTrackReport => ({
   schemaVersion: 1,
   endReason: 'Stop',
   inputs: [],
+  downloads: {
+    inFlight: 0,
+    ready: 0,
+    reservedBytes: '0',
+    bufferedBytes: '0',
+    peakBufferedBytes: '0',
+  },
   bytesWritten: '0',
   duration: { ticks: '0', timescale: 1 },
   requestedRange: null,
@@ -95,20 +107,6 @@ const emptyReport = (): HlsMultiTrackReport => ({
   historyTruncated: false,
   peaks: { queuedDescriptors: '0', queuedMetadataBytes: '0', samples: '0', sampleBytes: '0' },
 });
-type Snapshot = { url: string; text: string; metadata: HlsMediaPlaylist };
-type PreparedInputs = {
-  snapshots: [string, Snapshot][];
-  subtitleSnapshots: [string, Snapshot][];
-  audioSelections: { id: string; url: string; metadata: HlsTrackMetadata }[];
-  subtitleSelections: {
-    id: string;
-    url: string;
-    timelineInputId: string;
-    metadata: HlsTrackMetadata;
-  }[];
-  vod: boolean;
-  primary: Snapshot;
-};
 type PreparationCache = { bootstrap?: PreparedInputs };
 
 export async function runMultiTrack(
@@ -122,6 +120,8 @@ export async function runMultiTrack(
   ]
 ): Promise<{ report: HlsMultiTrackReport }> {
   const [, options, , factory, finite] = args;
+  const progress = getDownloadProgress(options);
+  progress?.start();
   validateAacOverlapRepair(options.timeline?.aacOverlapRepair);
   // A retry must never duplicate external writes or cross recovery identities.
   const eligible =
@@ -143,6 +143,7 @@ export async function runMultiTrack(
       attempt[6] = preparation;
       return runMultiTrackOnce(...attempt);
     },
+    progress,
   );
 }
 
@@ -155,6 +156,7 @@ async function runMultiTrackOnce(
   automaticAudio = false,
   preparation?: PreparationCache,
 ): Promise<{ report: HlsMultiTrackReport }> {
+  const progress = getDownloadProgress(options);
   const opts = options as HlsMultiTrackOptions & RequestOptions;
   const timelineRecorder = createTimelineRecorder(
     options.limits?.historyEntries ?? 128,
@@ -175,6 +177,12 @@ async function runMultiTrackOnce(
   host = {
     ...host,
     control: async (r) => {
+      if (progress && r.action === 'event' && r.event.type === 'state') {
+        const state = r.event.state;
+        if (state === 'running') progress.phase = 'downloading';
+        else if (state === 'paused' || state === 'draining' || state === 'finalizing')
+          progress.phase = state;
+      }
       if (r.action === 'event') timelineRecorder.event(r.event as any);
       if (r.action === 'event' && r.event.type === 'output') {
         r.event.output = describeOutput(r.event.output);
@@ -318,23 +326,13 @@ async function runMultiTrackOnce(
   };
   options.signal?.addEventListener('abort', abort, { once: true });
   if (options.signal?.aborted) abort();
-  const fetchSnapshot = async (url: string, signal: AbortSignal): Promise<Snapshot> => {
-    const resource = await readBoundedResource(
-      { url },
-      opts.decryption?.limits?.manifestBytes ?? 4 * 1024 * 1024,
-      opts.headers,
-      opts.maxRetry ?? adapter.segmentRetryAttempts,
-      signal,
-      Code.MANIFEST_FETCH_FAILED,
-      opts.browserRequest,
-    );
-    const text = new TextDecoder().decode(resource.bytes);
-    return {
-      url: resource.url,
-      text,
-      metadata: await cancellable(adapter.parseMediaPlaylist!(text, resource.url), signal),
-    };
-  };
+  const { fetchSnapshot, prepare } = selectionReader(
+    adapter,
+    opts,
+    initial.signal,
+    finite,
+    automaticAudio,
+  );
   const fail = (error: unknown) => {
     if (finished || stopped || options.signal?.aborted) return;
     firstFailure ??= error;
@@ -612,151 +610,6 @@ async function runMultiTrackOnce(
       opts.resume && factory.inspectRecovery
         ? await factory.inspectRecovery(opts.resume.directory)
         : undefined;
-    const prepare = async (): Promise<PreparedInputs> => {
-      let url = options.url;
-      const audioSelections: { id: string; url: string; metadata: HlsTrackMetadata }[] = [];
-      const subtitleSelections: {
-        id: string;
-        url: string;
-        timelineInputId: string;
-        metadata: HlsTrackMetadata;
-      }[] = [];
-      let primary!: Snapshot;
-      const visited = new Set<string>();
-      for (let depth = 0; depth <= 8; depth++) {
-        assertActive(initial.signal);
-        if (visited.has(url))
-          throw new HlsDownloaderError(Code.MANIFEST_INVALID, 'Master playlist cycle');
-        visited.add(url);
-        const resource = await readBoundedResource(
-          { url },
-          opts.decryption?.limits?.manifestBytes ?? 4 * 1024 * 1024,
-          opts.headers,
-          opts.maxRetry ?? adapter.segmentRetryAttempts,
-          initial.signal,
-          Code.MANIFEST_FETCH_FAILED,
-          opts.browserRequest,
-        );
-        const text = new TextDecoder().decode(resource.bytes);
-        if (/^\s*#EXT-X-STREAM-INF:/m.test(text)) {
-          const parsed = parseManifest(text, resource.url);
-          if (parsed.type !== 'playlist')
-            throw new HlsDownloaderError(Code.MANIFEST_INVALID, 'Invalid master');
-          const variant = selectBestVariant(parsed.data, opts.variant);
-          if (!variant) throw new HlsDownloaderError(Code.NO_VARIANT, 'No variant available');
-          if (variant.videoGroup)
-            throw new HlsDownloaderError(Code.UNSUPPORTED_RENDITION, 'Alternate video unavailable');
-          if (!audioSelections.length && !subtitleSelections.length) {
-            const renditions = parsed.renditions ?? [];
-            if (automaticAudio && !options.audioTracks?.length) {
-              const rendition = selectAudio(renditions, variant.audioGroup);
-              if (rendition?.uri)
-                audioSelections.push({
-                  id: 'audio',
-                  url: rendition.uri,
-                  metadata: trackMetadata(rendition),
-                });
-            }
-            for (const selection of options.audioTracks ?? []) {
-              const rendition = selectAudio(renditions, variant.audioGroup, selection.selector);
-              if (!rendition?.uri)
-                throw new HlsDownloaderError(
-                  Code.UNSUPPORTED_RENDITION,
-                  'Use embeddedAudio for primary audio',
-                );
-              audioSelections.push({
-                id: selection.id,
-                url: rendition.uri,
-                metadata: trackMetadata(rendition, selection.metadata),
-              });
-            }
-            for (const selection of options.subtitleTracks ?? []) {
-              const rendition = renditions.find(
-                (r) =>
-                  r.type === 'subtitles' &&
-                  r.groupId === variant.subtitlesGroup &&
-                  r.groupId === selection.selector.groupId &&
-                  r.name === selection.selector.name,
-              );
-              if (!rendition?.uri)
-                throw new HlsDownloaderError(
-                  Code.RENDITION_NOT_FOUND,
-                  'Selected subtitle rendition unavailable',
-                );
-              subtitleSelections.push({
-                id: selection.id,
-                url: rendition.uri,
-                timelineInputId: selection.timelineInputId ?? 'primary',
-                metadata: trackMetadata(rendition, selection.metadata),
-              });
-            }
-          }
-          if (opts.__rejectAudio && audioSelections.length)
-            throw new HlsDownloaderError(
-              Code.UNSUPPORTED_OUTPUT,
-              'Audio selection cannot be transcoded',
-            );
-          url = variant.uri;
-          continue;
-        }
-        if (/^#EXT-X-MEDIA:/m.test(text) && !/^#EXTINF:/m.test(text))
-          throw new HlsDownloaderError(Code.NO_VARIANT, 'No variant available');
-        primary = {
-          url: resource.url,
-          text,
-          metadata: await cancellable(
-            adapter.parseMediaPlaylist!(text, resource.url),
-            initial.signal,
-          ),
-        };
-        break;
-      }
-      if (!primary) throw new HlsDownloaderError(Code.MANIFEST_INVALID, 'Master recursion limit');
-      if ((options.audioTracks?.length || options.subtitleTracks?.length) && visited.size === 1)
-        throw new HlsDownloaderError(Code.RENDITION_NOT_FOUND, 'Track selection requires a master');
-      const selected = [...audioSelections, ...subtitleSelections];
-      if (
-        new Set(selected.map((t) => t.url)).size !== selected.length ||
-        selected.some((t) => t.url === primary.url)
-      )
-        throw new HlsDownloaderError(Code.UNSUPPORTED_RENDITION, 'Duplicate selected resource');
-      for (const list of [
-        [
-          ...(options.embeddedAudio === 'keep' ? [options.primaryAudio ?? {}] : []),
-          ...audioSelections.map((t) => t.metadata),
-        ],
-        subtitleSelections.map((t) => t.metadata),
-      ])
-        if (list.filter((t) => t.default).length > 1)
-          throw new HlsDownloaderError(Code.UNSUPPORTED_RENDITION, 'Multiple default tracks');
-      const snapshots: [string, Snapshot][] = [['primary', primary]];
-      for (const audio of audioSelections)
-        snapshots.push([audio.id, await fetchSnapshot(audio.url, initial.signal)]);
-      const subtitleSnapshots: [string, Snapshot][] = [];
-      for (const subtitle of subtitleSelections)
-        subtitleSnapshots.push([subtitle.id, await fetchSnapshot(subtitle.url, initial.signal)]);
-
-      const manifestBytes = [...snapshots, ...subtitleSnapshots].reduce(
-        (sum, [, s]) => sum + new TextEncoder().encode(s.text).length,
-        0,
-      );
-      if (manifestBytes > (options.limits?.queuedMetadataBytes ?? 4 * 1024 * 1024))
-        throw new HlsDownloaderError(
-          Code.RESOURCE_LIMIT_EXCEEDED,
-          'Selected manifests exceed aggregate metadata budget',
-        );
-      if (finite && [...snapshots, ...subtitleSnapshots].some(([, s]) => !s.metadata.endList))
-        throw new HlsDownloaderError(
-          Code.UNSUPPORTED_RENDITION,
-          'Multi-track download requires ENDLIST on every selected input',
-        );
-      const vod =
-        finite ||
-        [...snapshots, ...subtitleSnapshots].every(
-          ([, s]) => s.metadata.endList && s.metadata.playlistType !== 'Event',
-        );
-      return { snapshots, subtitleSnapshots, audioSelections, subtitleSelections, vod, primary };
-    };
     // An AAC retry belongs to the same VOD selection. Re-fetching a master can
     // rotate CDN session URLs even when the underlying media has not changed.
     const bootstrap: PreparedInputs =
@@ -765,6 +618,9 @@ async function runMultiTrackOnce(
     if (preparation && !preparation.bootstrap) preparation.bootstrap = structuredClone(bootstrap);
     const { snapshots, subtitleSnapshots, audioSelections, subtitleSelections, vod, primary } =
       bootstrap;
+    if (progress && finite && !opts.resume && !options.timeline?.range && !options.durationLimit) {
+      progress.estimatedTotalBytes = declaredMediaBytes(snapshots);
+    }
     const recoverySnapshots: object[] = [];
     if (restoration?.request && !restoration.terminal && !vod) {
       for (const [id, snapshot] of snapshots) {
@@ -964,7 +820,7 @@ async function runMultiTrackOnce(
               stopPolling();
             return await host.control(r);
           } catch (error) {
-            firstFailure ??= error;
+            if (!finished) firstFailure ??= error;
             throw error;
           }
         },
@@ -1051,6 +907,7 @@ async function runMultiTrackOnce(
         return JSON.stringify({ report: emptyReport(), totalSegments: 0 });
       }
       const running = bridge.run();
+      progress?.attach(async () => checkRecording(await bridge!.command('{"action":"metrics"}')));
       void running.catch(() => {});
       resolveBridge(bridge);
       try {
@@ -1065,14 +922,13 @@ async function runMultiTrackOnce(
             lane.task = poll(id, restoration?.request ? undefined : snapshot);
             track(lane.task);
           }
-        const result = await running;
-        if (firstFailure) throw firstFailure;
-        return result;
+        return await running;
       } finally {
         finished = true;
         stopPolling();
         lifetime.abort();
         await Promise.allSettled([...tasks]);
+        if (progress) await progress.detach();
         bridge.dispose();
       }
     };
@@ -1088,6 +944,7 @@ async function runMultiTrackOnce(
         return pending;
       },
     )) as unknown as { report: HlsMultiTrackReport };
+    if (firstFailure) throw firstFailure;
     execution.report.outputs = execution.report.outputs.map(describeOutput);
     execution.report.timelineMap = timelineRecorder.finish(execution.report);
     return execution;
@@ -1114,55 +971,4 @@ async function runMultiTrackOnce(
     sidecars.abort(new HlsDownloaderError(Code.ABORTED, 'Operation ended'));
     options.signal?.removeEventListener('abort', abort);
   }
-}
-
-function trackMetadata(r: Rendition, override?: HlsTrackMetadata): HlsTrackMetadata {
-  return { language: r.language ?? 'und', name: r.name, default: r.default, ...override };
-}
-export function validateSelection(options: HlsMultiTrackOptions): void {
-  if (!['keep', 'exclude'].includes(options.embeddedAudio) || options.audio !== undefined)
-    throw new HlsDownloaderError(
-      Code.UNSUPPORTED_RENDITION,
-      'Choose embeddedAudio explicitly; audio is not a multi-track option',
-    );
-  const audio = options.audioTracks ?? [],
-    subtitles = options.subtitleTracks ?? [];
-  if (
-    !Array.isArray(audio) ||
-    !Array.isArray(subtitles) ||
-    audio.length > 31 ||
-    subtitles.length > 32
-  )
-    throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Multi-track input limit exceeded');
-  const ids = new Set(['primary']);
-  for (const t of [...audio, ...subtitles]) {
-    if (typeof t.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(t.id) || ids.has(t.id))
-      throw new HlsDownloaderError(
-        Code.UNSUPPORTED_RENDITION,
-        'Track IDs must be unique and nonempty',
-      );
-    ids.add(t.id);
-    if (
-      !t.selector ||
-      !('language' in t.selector
-        ? typeof t.selector.language === 'string' && t.selector.language.length
-        : typeof t.selector.groupId === 'string' && typeof t.selector.name === 'string')
-    )
-      throw new HlsDownloaderError(Code.UNSUPPORTED_RENDITION, 'Invalid track selector');
-  }
-  const mediaIds = new Set(['primary', ...audio.map((t) => t.id)]);
-  if (
-    subtitles.some((t) => !mediaIds.has(t.timelineInputId ?? 'primary')) ||
-    options.timeline?.anchors?.some((a) => !mediaIds.has(a.inputId))
-  )
-    throw new HlsDownloaderError(Code.SUBTITLE_INVALID, 'Unknown timeline input', {
-      reason: 'MissingSubtitleMapping',
-    });
-  if (
-    options.playbackTarget !== undefined &&
-    !['container', 'direct-browser', 'avfoundation', 'vlc', 'iina', 'ffmpeg'].includes(
-      options.playbackTarget,
-    )
-  )
-    throw new HlsDownloaderError(Code.UNSUPPORTED_OUTPUT, 'Unknown playback target');
 }

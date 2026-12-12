@@ -396,20 +396,7 @@ impl Bridge {
                     .with_probe_segments(b.probe_segments.unwrap_or(2))
                     .with_max_skew(b.max_skew.unwrap_or(MediaTime::new(30, 1).unwrap())),
             )
-            .with_resources(
-                ResourceOptions::default()
-                    .with_sample_limit(k.limits.samples)
-                    .with_limits(
-                        k.limits.resource_bytes,
-                        k.limits.waiting_bytes,
-                        k.limits.resources,
-                    )
-                    .with_encrypted_ranges(if k.encrypted_ranges == "complete-resources" {
-                        EncryptedRangePolicy::CompleteResources
-                    } else {
-                        EncryptedRangePolicy::Reject
-                    }),
-            )
+            .with_resources(k.resources())
             .with_experimental_gcm(k.experimental_gcm)
             .with_missing_segments(match o.missing_segments.as_deref().unwrap_or("fail") {
                 "fail" => MissingSegmentPolicy::Fail,
@@ -497,34 +484,22 @@ impl Bridge {
             }),
             std::time::Duration::from_millis(b.input_timeout_ms.unwrap_or(30000)),
         );
-        let source = Arc::new(SourceHost {
-            host: host.clone(),
-            cap: k.limits.resource_bytes,
-            ids: Mutex::new(Vec::new()),
-            next: Arc::new(AtomicU32::new(1)),
-        });
-        let keys = KeySession::new(
-            k.operation_id.clone(),
-            k.scope.clone(),
-            Arc::new(Provider(host.clone())),
-            Arc::new(Clock(host)),
-            KeySessionOptions::default()
-                .with_limits(
-                    k.limits.key_requests,
-                    k.limits.cached_keys,
-                    k.limits.key_waiters,
-                )
-                .with_formats(
-                    k.key_formats
-                        .iter()
-                        .map(|f| KeyFormatSupport::new(&f.format, f.versions.clone()))
-                        .collect(),
-                ),
-        )
-        .map_err(|_| error("KEY_INVALID", "options"))?;
+        let next = Arc::new(AtomicU32::new(1));
+        let source = |subtitle| {
+            Arc::new(SourceHost {
+                host: host.clone(),
+                cap: k.limits.resource_bytes,
+                ids: Mutex::new(Vec::new()),
+                next: next.clone(),
+                subtitle,
+            })
+        };
+        let subtitle_source = source(true);
+        let source = source(false);
+        let keys = k.keys(host)?;
         let selection = r.multitrack.as_ref().ok_or_else(invalid)?;
         selection.check_playback(&o.output_type, &o.format, o.max_bytes, false)?;
-        let inputs = selection.inputs(source.clone())?;
+        let inputs = selection.inputs(source)?;
         #[cfg(not(target_arch = "wasm32"))]
         let recovery = r
             .recovery
@@ -606,7 +581,7 @@ impl Bridge {
         let handle = session.handle();
         Ok(Self {
             handle,
-            source,
+            source: subtitle_source,
             subtitle_samples: b.samples.unwrap_or(65536),
             subtitle_bytes: b.sample_bytes.unwrap_or(64 * 1024 * 1024),
             session: Mutex::new(Some(session)),
@@ -686,6 +661,10 @@ impl Bridge {
         let action = serde_json::from_str::<Value>(text)
             .ok()
             .and_then(|v| v["action"].as_str().map(str::to_owned));
+        // A snapshot must not wake the writer or enter the recovery journal.
+        if action.as_deref() == Some("metrics") {
+            return json!(self.handle.metrics());
+        }
         if action.as_deref() == Some("subtitleResource") {
             return super::subtitle::read_text(
                 &self.handle,
@@ -742,6 +721,15 @@ impl Bridge {
         result
     }
     pub async fn run(&self) -> Value {
+        let mut result = self.run_writer().await;
+        // Native removes the handle as soon as run returns. Preserve final
+        // counters on failure without synthesizing a successful media report.
+        if result.get("error").is_some() {
+            result["metrics"] = json!(self.handle.metrics());
+        }
+        result
+    }
+    async fn run_writer(&self) -> Value {
         let session = self.session.lock().unwrap().take();
         let Some(session) = session else {
             return error("RECORDING_FAILED", "Closed");

@@ -44,6 +44,7 @@ export type HlsDownloaderErrorDetails = {
   segmentIndex?: number;
   inputRole?: 'primary' | 'audio' | 'subtitles';
   phase?: string;
+  probeFailure?: import('./inspection').HlsProbeFailure;
   aacOverlap?: import('./timeline').HlsAacOverlapDiagnostic;
   aacRepair?: import('./timeline').HlsAacRepairDiagnostic;
   reason?: string;
@@ -87,6 +88,7 @@ export class HlsDownloaderError extends Error {
   readonly segmentIndex?: number;
   readonly inputRole?: 'primary' | 'audio' | 'subtitles';
   readonly phase?: string;
+  readonly probeFailure?: import('./inspection').HlsProbeFailure;
   readonly aacOverlap?: import('./timeline').HlsAacOverlapDiagnostic;
   readonly aacRepair?: import('./timeline').HlsAacRepairDiagnostic;
   readonly reason?: string;
@@ -120,6 +122,7 @@ export class HlsDownloaderError extends Error {
     this.segmentIndex = details.segmentIndex;
     this.inputRole = details.inputRole;
     this.phase = details.phase;
+    this.probeFailure = details.probeFailure;
     this.reason = details.reason;
     this.aacOverlap = details.aacOverlap ?? undefined;
     this.aacRepair = details.aacRepair ?? undefined;

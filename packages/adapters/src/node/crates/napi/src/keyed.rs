@@ -14,7 +14,7 @@ pub struct KeyReply {
     pub ttl: Option<String>,
 }
 struct Host {
-    read: Arc<ThreadsafeFunction<String, Promise<Buffer>>>,
+    read: Arc<ThreadsafeFunction<String, Promise<Option<Buffer>>>>,
     resolve: Arc<ThreadsafeFunction<String, Promise<KeyReply>>>,
     abort: ThreadsafeFunction<String>,
     start: Instant,
@@ -36,7 +36,7 @@ impl wire::Host for Host {
                 .map_err(|_| Error::Http("read bridge failed".into()))?
                 .await
                 .map_err(|_| Error::Http("read bridge failed".into()))?
-                .to_vec())
+                .map(|b| b.to_vec()))
         })
     }
     fn resolve(&self, request: String) -> KeyFuture<wire::Reply> {
@@ -101,7 +101,7 @@ fn recordings() -> &'static dashmap::DashMap<String, Arc<wire::continuous::Bridg
 #[napi]
 pub fn continuous_create(
     request: String,
-    read: ThreadsafeFunction<String, Promise<Buffer>>,
+    read: ThreadsafeFunction<String, Promise<Option<Buffer>>>,
     write: ThreadsafeFunction<(Buffer, String), Promise<()>>,
     resolve: ThreadsafeFunction<String, Promise<KeyReply>>,
     abort: ThreadsafeFunction<String>,
@@ -161,4 +161,20 @@ pub fn query_capability_native(request: String) -> String {
 #[napi]
 pub fn inspect_recovery_native(directory: String) -> String {
     wire::recovery::inspect(&directory).to_string()
+}
+
+#[napi]
+pub async fn probe_native(
+    request: String,
+    read: ThreadsafeFunction<String, Promise<Option<Buffer>>>,
+    resolve: ThreadsafeFunction<String, Promise<KeyReply>>,
+    abort: ThreadsafeFunction<String>,
+) -> String {
+    let host = Arc::new(Host {
+        read: Arc::new(read),
+        resolve: Arc::new(resolve),
+        abort,
+        start: Instant::now(),
+    });
+    wire::inspection::run(&request, host).await.to_string()
 }

@@ -61,9 +61,11 @@
             },
           });
           const {
-            report: { peaks, ...report },
+            report: { peaks, downloads, ...report },
           } = await recording.result;
           if (!closed || recording.state !== 'completed') throw Error('early completion');
+          if (downloads.ready || downloads.inFlight || downloads.reservedBytes !== '0' || downloads.bufferedBytes !== '0')
+            throw Error('Window still occupied');
           if (BigInt(peaks.queuedDescriptors) > 128n) throw Error('queue budget');
           const bytes = canonical(new Uint8Array(await new Blob(chunks).arrayBuffer()));
           const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
@@ -127,13 +129,18 @@
         )
           throw Error('close contract');
         for (const action of ['resume', 'stop', 'cancel']) {
+          let snapshot;
           const session = new HlsDownloader({ adapter: BrowserAdapter }).startRecording({
             url: location.origin + '/finite/master.m3u8',
+            progressIntervalMs: 5,
+            onProgress(p) { snapshot = p; },
             output: { type: 'writable', writable: new WritableStream() },
           });
           const result = session.result.catch((e) => e);
           await session.pause();
           await new Promise((r) => setTimeout(r, 25));
+          if (snapshot.phase !== 'paused' || snapshot.engine?.scope !== 'session')
+            throw Error('Paused snapshot unavailable');
           if (session.state !== 'paused') throw Error('pause acknowledgement');
           await session[action]();
           const value = await result;

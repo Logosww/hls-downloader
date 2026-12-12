@@ -173,6 +173,7 @@ export async function resolveMedia(
 }
 
 export type EngineBridgeResult = {
+  probe?: import('@hls-downloader/shared').HlsProbeReport;
   report?: import('@hls-downloader/shared').HlsEngineReport;
   totalSegments: number;
   error?: {

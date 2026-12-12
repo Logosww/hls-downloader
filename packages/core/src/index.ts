@@ -1,4 +1,7 @@
+import { createProgress } from './progress';
 import type {
+  HlsInspectOptions,
+  HlsInspection,
   HlsMultiTrackOptions,
   HlsMultiTrackResult,
   HlsMultiTrackSession,
@@ -155,10 +158,12 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
   }
   #createOperationContext(
     operationId: string,
+    progress?: DownloaderContext['progress'],
     snapshot = this.#snapshotContext(),
   ): DownloaderContext {
     return {
       ...snapshot,
+      progress,
       operationId,
       emit: <E extends import('@hls-downloader/shared').HlsDownloaderEvent>(
         event: E,
@@ -219,6 +224,27 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       ...(request ? { browserRequest: { ...request } } : {}),
     };
   }
+  async inspect(
+    options: HlsInspectOptions & HlsDownloaderConfigFactory<T>['requestOptions'],
+  ): Promise<HlsInspection> {
+    if (!this.#adapter.inspect)
+      throw new HlsDownloaderError(
+        HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
+        'Inspection is unavailable',
+      );
+    const snapshot = this.#snapshotRequestOptions(options);
+    return this.#adapter.inspect(
+      injectContext(
+        {
+          ...snapshot,
+          variant: structuredClone(snapshot.variant),
+          audioTracks: structuredClone(snapshot.audioTracks),
+          probeLimits: snapshot.probeLimits && { ...snapshot.probeLimits },
+        },
+        this.#snapshotContext(),
+      ),
+    );
+  }
   async parseMediaPlaylist(text: string, url: string): Promise<HlsMediaPlaylist> {
     if (!this.#adapter.parseMediaPlaylist)
       throw new HlsDownloaderError(
@@ -244,7 +270,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
     options = this.#snapshotRequestOptions(options);
     const operationId = options.operationId ?? globalThis.crypto.randomUUID();
     options = { ...options, operationId };
-    const context = this.#createOperationContext(operationId);
+    const context = this.#createOperationContext(operationId, createProgress(operationId, options));
     await this.init();
     try {
       if (
@@ -263,6 +289,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
         );
       }
       const result = await this.#adapter.download(injectContext(options, context));
+      context.progress?.finish();
       return {
         ...(result as object),
         operationId,
@@ -277,6 +304,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
           : HlsDownloaderErrorCode.TRANSMUX_FAILED,
         { adapter: this.#adapter.name, url: options.url },
       );
+      context.progress?.finish(error);
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     }
@@ -297,7 +325,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
     options = this.#snapshotRequestOptions(options);
     const operationId = options.operationId ?? globalThis.crypto.randomUUID();
     options = { ...options, operationId };
-    const context = this.#createOperationContext(operationId);
+    const context = this.#createOperationContext(operationId, createProgress(operationId, options));
     await this.init();
     try {
       if ((options as Record<string, unknown>).resume !== undefined) {
@@ -307,12 +335,14 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
         );
       }
       const result = await this.#adapter.downloadToStream(injectContext(options, context), onChunk);
+      context.progress?.finish();
       return { ...result, operationId };
     } catch (cause) {
       const error = normalizeHlsError(cause, HlsDownloaderErrorCode.TRANSMUX_FAILED, {
         adapter: this.#adapter.name,
         url: options.url,
       });
+      context.progress?.finish(error);
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     }
@@ -352,7 +382,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
     options = this.#snapshotRequestOptions(options);
     const operationId = options.operationId ?? globalThis.crypto.randomUUID();
     options = { ...options, operationId };
-    const context = this.#createOperationContext(operationId);
+    const context = this.#createOperationContext(operationId, createProgress(operationId, options));
     const controller = new AbortController();
     const aborted = () =>
       new HlsDownloaderError(HlsDownloaderErrorCode.ABORTED, 'Operation aborted');
@@ -434,6 +464,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       acquire();
       await output(() => writer!.close());
       context.emit?.(HlsDownloaderEvent.READY_FOR_DOWNLOAD);
+      context.progress?.finish();
       return { ...result, operationId };
     } catch (cause) {
       const error = normalizeHlsError(cause, HlsDownloaderErrorCode.TRANSMUX_FAILED, {
@@ -444,6 +475,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       // A user sink may never settle its in-flight write. Do not make cancellation
       // depend on that sink; observe abort rejection without delaying cleanup.
       if (writer) void writer.abort(error).catch(() => {});
+      context.progress?.finish(error);
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     } finally {
@@ -488,7 +520,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
     const context = this.#snapshotContext();
     const session = createRecording(
       snapshot as unknown as HlsRecordingOptions<O>,
-      async (request, host) => {
+      async (request, host, progress) => {
         if (
           !this.#adapter.runMultiTrack ||
           !this.capabilities.multiTrack?.outputs.includes(request.output.type)
@@ -501,7 +533,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
         return this.#adapter.runMultiTrack(
           injectContext(
             request as unknown as HlsMultiTrackOptions,
-            this.#createOperationContext(request.operationId!, context),
+            this.#createOperationContext(request.operationId!, progress, context),
           ),
           host as HlsMultiTrackHost,
           finite,
@@ -546,7 +578,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
     const context = this.#snapshotContext();
     return createRecording(
       snapshot,
-      async (request, host) => {
+      async (request, host, progress) => {
         if (
           !this.#adapter.runRecording ||
           !this.capabilities.recording?.outputs.includes(request.output.type)
@@ -557,7 +589,10 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
           );
         await awaitRecordingInit(this.init(), request.signal!);
         return this.#adapter.runRecording(
-          injectContext(request, this.#createOperationContext(request.operationId!, context)),
+          injectContext(
+            request,
+            this.#createOperationContext(request.operationId!, progress, context),
+          ),
           host,
         );
       },
@@ -571,7 +606,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
   ): Promise<HlsOutputsResult<HlsDownloaderConfigFactory<T>['downloadResult']>> {
     options = this.#snapshotRequestOptions(options);
     const operationId = options.operationId ?? globalThis.crypto.randomUUID();
-    const context = this.#createOperationContext(operationId);
+    const context = this.#createOperationContext(operationId, createProgress(operationId, options));
     try {
       if (!this.#adapter.downloadOutputs || !this.capabilities.timeline)
         throw new HlsDownloaderError(
@@ -582,6 +617,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       const result = await this.#adapter.downloadOutputs(
         injectContext({ ...options, operationId }, context),
       );
+      context.progress?.finish();
       return { ...result, operationId } as HlsOutputsResult<
         HlsDownloaderConfigFactory<T>['downloadResult']
       >;
@@ -590,6 +626,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
         adapter: this.#adapter.name,
         url: options.url,
       });
+      context.progress?.finish(error);
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     }
@@ -604,7 +641,7 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
   > {
     options = this.#snapshotRequestOptions(options);
     const operationId = options.operationId ?? globalThis.crypto.randomUUID();
-    const context = this.#createOperationContext(operationId);
+    const context = this.#createOperationContext(operationId, createProgress(operationId, options));
     const controller = new AbortController();
     const abort = () => controller.abort();
     options.signal?.addEventListener('abort', abort, { once: true });
@@ -625,10 +662,12 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       if (controller.signal.aborted)
         throw new HlsDownloaderError(HlsDownloaderErrorCode.ABORTED, 'Operation aborted');
       context.emit?.(HlsDownloaderEvent.READY_FOR_DOWNLOAD);
+      context.progress?.finish();
       return { ...result, operationId };
     } catch (cause) {
       const error = manager.error(cause);
       controller.abort();
+      context.progress?.finish(error);
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     } finally {

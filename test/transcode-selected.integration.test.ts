@@ -1,3 +1,4 @@
+import type { HlsDownloadProgress } from '../packages/shared/src/index';
 import { afterEach, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -34,7 +35,10 @@ for (const preset of ['h264', 'hevc', 'vp9'] as const)
       servers.push(server);
       const requests: string[] = [];
       const d = new HlsDownloader({ adapter: NodeAdapter });
+      const progressSamples: HlsDownloadProgress[] = [];
       const result = await d.download({
+        onProgress: (p) => progressSamples.push(p),
+        progressIntervalMs: 5,
         url: server.origin + '/master.m3u8',
         filename: filename(preset === 'vp9' ? 'webm' : 'mp4'),
         audio: { groupId: 'a', name: 'en' },
@@ -61,6 +65,11 @@ for (const preset of ['h264', 'hevc', 'vp9'] as const)
       // Engine expands this range to the decodable two-second boundary.
       expect(Number(p.format.duration)).toBeCloseTo(2, 1);
       expect(result.report).toBeUndefined();
+      expect(progressSamples.at(-1)!.phase).toBe('completed');
+      const intermediate = progressSamples.at(-1)!.engine!;
+      expect(intermediate.inputs).toHaveLength(2);
+      expect(BigInt(intermediate.bytesWritten)).toBeGreaterThan(0n);
+      expect(intermediate.bytesWritten).not.toBe(String(readFileSync(result.filePath).length));
       const starts = p.streams.map((s: any) => Number(s.start_time));
       expect(Math.abs(starts[1] - starts[0])).toBeLessThan(0.03);
       const pcm = execFileSync('ffmpeg', [

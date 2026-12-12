@@ -19,7 +19,8 @@ window.runMultiTrack = async () => {
     const bytes = new Uint8Array(chunks.reduce((n, b) => n + b.length, 0));
     let at = 0; for (const b of chunks) { bytes.set(b, at); at += b.length; }
     const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', canonicalMp4(bytes))), b => b.toString(16).padStart(2, '0')).join('');
-    const { peaks, configurationId, ...report } = result.report;
+    const { peaks, downloads, configurationId, ...report } = result.report;
+    if (downloads.ready || downloads.inFlight || downloads.reservedBytes !== '0' || downloads.bufferedBytes !== '0') throw Error('Window still occupied');
     results.push({ name: embeddedAudio, hash, report });
   }
   for (const kind of ['clear', 'aes128', 'sample_aes', 'aes128_rotation', 'sample_aes_rotation']) {

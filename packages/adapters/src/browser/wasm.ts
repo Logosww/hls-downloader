@@ -1,6 +1,7 @@
 import init, {
   BrowserRecording,
   parse_media_playlist_browser,
+  probe_browser,
   query_capability_browser,
 } from './generated/hls_transmux_browser_wasm.js';
 import { HlsDownloaderError, HlsDownloaderErrorCode as Code } from '@hls-downloader/shared';
@@ -15,4 +16,4 @@ export function ensureWasm(): Promise<void> {
   })());
 }
 export const ensureRecordingWasm = ensureWasm;
-export { BrowserRecording, parse_media_playlist_browser, query_capability_browser };
+export { probe_browser, BrowserRecording, parse_media_playlist_browser, query_capability_browser };

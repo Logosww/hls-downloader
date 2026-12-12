@@ -1,7 +1,22 @@
 import { HlsDownloaderError, HlsDownloaderErrorCode as Code } from '@hls-downloader/shared';
-import type { HlsDownloaderBrowserRequestOptions } from '@hls-downloader/shared';
+import type {
+  DownloadProgressTracker,
+  HlsDownloaderBrowserRequestOptions,
+} from '@hls-downloader/shared';
 import { assertActive, cancellable, requestMedia } from './browser/request';
 import { normalizeMaxAttempts, isRetryableStatus, waitForRetry } from './browser/retry';
+
+export class ResourceByteLimit extends HlsDownloaderError {
+  constructor(code: Code) {
+    super(code, 'Resource exceeds byte limit');
+  }
+}
+
+export interface RequestBudget {
+  request(retry: boolean): void;
+  receive(size: number): void;
+  check(size: bigint): void;
+}
 
 /** Bounds bytes while consuming the body; protocol offsets never pass through Number. */
 export async function readBoundedResource(
@@ -12,6 +27,8 @@ export async function readBoundedResource(
   signal: AbortSignal,
   code: Code = Code.SEGMENT_FETCH_FAILED,
   transport?: HlsDownloaderBrowserRequestOptions,
+  progress?: DownloadProgressTracker,
+  budget?: RequestBudget,
 ): Promise<{ bytes: Uint8Array; url: string }> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)
     throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Invalid resource limit');
@@ -25,8 +42,13 @@ export async function readBoundedResource(
     code === Code.KEY_RESOLUTION_FAILED ? Code.KEY_INVALID : Code.RESOURCE_LIMIT_EXCEEDED;
   for (let attempt = 1; ; attempt++) {
     assertActive(signal);
+    budget?.request(attempt > 1);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let retryable = true;
+    if (progress) {
+      progress.activeRequests++;
+      if (attempt > 1) progress.retryCount++;
+    }
     try {
       const requestHeaders = new Headers(headers);
       if (offset !== undefined)
@@ -61,9 +83,10 @@ export async function readBoundedResource(
         }
       }
       const declared = response.headers.get('content-length');
+      if (budget && declared && /^\d+$/.test(declared)) budget.check(BigInt(declared));
       if (declared && /^\d+$/.test(declared) && BigInt(declared) > BigInt(maxBytes)) {
         retryable = false;
-        throw new HlsDownloaderError(capCode, 'Resource exceeds byte limit');
+        throw new ResourceByteLimit(capCode);
       }
       const chunks: Uint8Array[] = [];
       let size = 0;
@@ -71,9 +94,11 @@ export async function readBoundedResource(
         const part = await cancellable(reader.read(), signal);
         assertActive(signal);
         if (part.done) break;
+        budget?.receive(part.value.length);
+        if (progress) progress.receivedBytes += BigInt(part.value.length);
         if (part.value.length > maxBytes - size) {
           retryable = false;
-          throw new HlsDownloaderError(capCode, 'Resource exceeds byte limit');
+          throw new ResourceByteLimit(capCode);
         }
         size += part.value.length;
         if (!fullRangeResponse && length !== undefined && BigInt(size) > length) {
@@ -101,13 +126,17 @@ export async function readBoundedResource(
       };
     } catch (error) {
       assertActive(signal);
-      if (error instanceof HlsDownloaderError && error.code === Code.REQUEST_POLICY_DENIED)
+      if (
+        error instanceof HlsDownloaderError &&
+        (error.code === Code.REQUEST_POLICY_DENIED || error.code === Code.RESOURCE_LIMIT_EXCEEDED)
+      )
         throw error;
       if (!retryable || attempt >= normalizeMaxAttempts(maxRetry))
         throw error instanceof HlsDownloaderError
           ? error
           : new HlsDownloaderError(code, 'Resource request failed', { attempt });
     } finally {
+      if (progress) progress.activeRequests--;
       if (reader) {
         try {
           void reader.cancel().catch(() => {});

@@ -205,7 +205,36 @@ export type HlsDownloaderBrowserTranscodeOptions = {
   audioBitrate?: string | number;
 };
 
+/** Operation totals span automatic AAC repair attempts. All byte counts are decimal strings. */
+export type HlsDownloadProgress = {
+  operationId: string;
+  phase:
+    | Exclude<import('./recording').HlsRecordingState, 'running'>
+    | 'downloading'
+    | 'transcoding';
+  elapsedMs: number;
+  /** Media and MAP response bytes read, including retries and full responses to range requests. */
+  receivedBytes: string;
+  activeRequests: number;
+  retryCount: number;
+  cacheHits: number;
+  downloadedBytes: string;
+  committedBytes: string;
+  mapBytes: string;
+  /** Recent ordered media consumption in bytes per second. */
+  speed?: number;
+  estimatedTotalBytes?: string;
+  /** Remaining media download time in seconds, when known. */
+  eta?: number;
+  /** Current or last session. Absent before the first engine snapshot. */
+  engine?: import('./recording').HlsEngineMetrics;
+};
+
 export type HlsDownloaderDownloadOptions = {
+  /** Sample engine-backed downloads and receive one terminal update. */
+  onProgress?: (progress: HlsDownloadProgress) => void;
+  /** Sampling interval in milliseconds (default 250). */
+  progressIntervalMs?: number;
   /** Maximum collected MP4 bytes; browser default is 256 MiB. */
   maxBytes?: number;
   timeline?: HlsTimelineOptions;
@@ -285,6 +314,9 @@ export interface HlsDownloaderAdapterInternal<
     options: import('./recording').HlsRecordingOptions<RecordingOutput> & RequestOptions,
     host: import('./recording').HlsRecordingHost,
   ): Promise<{ report: import('./recording').HlsRecordingReport }>;
+  inspect?(
+    options: import('./inspection').HlsInspectOptions & RequestOptions,
+  ): Promise<import('./inspection').HlsInspection>;
   parseMediaPlaylist?(text: string, url: string): Promise<HlsMediaPlaylist>;
   queryCapability(
     query: import('./capability').HlsCapabilityQuery,

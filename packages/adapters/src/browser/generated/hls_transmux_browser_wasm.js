@@ -197,11 +197,6 @@ function debugString(val) {
     // TODO we could test for more things here, like `Set`s and `Map`s.
     return className;
 }
-
-export function start() {
-    wasm.start();
-}
-
 /**
  * @param {string} text
  * @param {string} url
@@ -243,17 +238,36 @@ export function query_capability_browser(request) {
     }
 }
 
+/**
+ * @param {string} request
+ * @param {Function} read
+ * @param {Function} resolve
+ * @param {Function} abort
+ * @returns {Promise<string>}
+ */
+export function probe_browser(request, read, resolve, abort) {
+    const ptr0 = passStringToWasm0(request, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.probe_browser(ptr0, len0, read, resolve, abort);
+    return ret;
+}
+
 function takeFromExternrefTable0(idx) {
     const value = wasm.__wbindgen_export_2.get(idx);
     wasm.__externref_table_dealloc(idx);
     return value;
 }
-function __wbg_adapter_24(arg0, arg1, arg2) {
-    wasm.closure210_externref_shim(arg0, arg1, arg2);
+
+export function start() {
+    wasm.start();
 }
 
-function __wbg_adapter_51(arg0, arg1, arg2, arg3) {
-    wasm.closure341_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_24(arg0, arg1, arg2) {
+    wasm.closure223_externref_shim(arg0, arg1, arg2);
+}
+
+function __wbg_adapter_52(arg0, arg1, arg2, arg3) {
+    wasm.closure361_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const BrowserRecordingFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -397,7 +411,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_51(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_52(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -490,8 +504,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper965 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 211, __wbg_adapter_24);
+    imports.wbg.__wbindgen_closure_wrapper1120 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 224, __wbg_adapter_24);
         return ret;
     };
     imports.wbg.__wbindgen_debug_string = function(arg0, arg1) {

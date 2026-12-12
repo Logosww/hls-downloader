@@ -47,16 +47,35 @@ export type HlsRecordingProgress = {
   discovered: string;
   accepted: string;
   downloaded: string;
+  /** Validated media consumed in this session, before decryption. */
+  downloadedBytes: string;
+  /** Original media lengths committed in this session. */
+  committedBytes: string;
+  /** Initialization resources loaded in this session, separate from media. */
+  mapBytes: string;
   decrypted: string;
   committed: string;
   committedSlot: { inputId: string; generation: string; epoch: string; sequence: string } | null;
 };
-export type HlsEngineMediaReport = {
+/** Shared media prefetch window. Byte counters are decimal strings. */
+export type HlsEngineDownloadStats = {
+  inFlight: number;
+  ready: number;
+  reservedBytes: string;
+  bufferedBytes: string;
+  peakBufferedBytes: string;
+};
+export type HlsEngineMetrics = {
+  scope: 'session';
+  inputs: HlsRecordingProgress[];
+  downloads: HlsEngineDownloadStats;
+  /** Absolute engine output. May include restored output or an intermediate remux. */
+  bytesWritten: string;
+};
+export type HlsEngineMediaReport = Omit<HlsEngineMetrics, 'scope'> & {
   aacRepairs?: import('./timeline').HlsAacRepairSummary[];
   schemaVersion: 1;
   endReason: 'Eof' | 'Stop' | 'DurationLimit';
-  inputs: HlsRecordingProgress[];
-  bytesWritten: string;
   duration: HlsMediaTime;
   requestedRange: HlsPresentationRange | null;
   actualRange: HlsPresentationRange | null;
@@ -106,6 +125,8 @@ export type HlsRecordingOptions<O extends HlsRecordingOutput = HlsRecordingOutpu
     Pick<
       HlsDownloaderDownloadOptions,
       | 'operationId'
+      | 'onProgress'
+      | 'progressIntervalMs'
       | 'maxRetry'
       | 'variant'
       | 'audio'

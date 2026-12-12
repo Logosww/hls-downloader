@@ -24,7 +24,29 @@ type BrandedInternal = HlsDownloaderAdapterInternal & {
   [ADAPTER_BRAND]?: true;
 };
 
+/** @internal Only allocated for operations with a progress observer. */
+export type DownloadProgressTracker = {
+  phase: import('./types').HlsDownloadProgress['phase'];
+  receivedBytes: bigint;
+  activeRequests: number;
+  retryCount: number;
+  cacheHits: number;
+  estimatedTotalBytes?: bigint;
+  start(): void;
+  attach(read: () => Promise<import('./recording').HlsEngineMetrics>): void;
+  detach(): Promise<void>;
+  report(value: Omit<import('./recording').HlsEngineMetrics, 'scope'>): void;
+  finish(error?: HlsDownloaderError): void;
+};
+
+export function getDownloadProgress(
+  options: Record<string, unknown>,
+): DownloadProgressTracker | undefined {
+  return readContext(options)?.progress;
+}
+
 export type DownloaderContext = {
+  readonly progress?: DownloadProgressTracker;
   readonly cacheOwner?: object;
   readonly internal: HlsDownloaderAdapterInternal;
   getGlobalOptions(): unknown | null;

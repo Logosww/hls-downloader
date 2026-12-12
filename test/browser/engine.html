@@ -9,17 +9,33 @@ window.runEngine = async () => {
     if(e.code!==code)throw Error(`Expected ${code}, received ${e.code}`);
   };
   for(const kind of ['ts','fmp4','packed']){
-    const url=`/gcm/${kind}/media.m3u8`;
+    const url=location.origin+`/gcm/${kind}/media.m3u8`;
     await reject({url},'UNSUPPORTED_ENCRYPTION');
     await reject({url,decryption:{experimentalGcm:true,keyResolver:async()=>({key:new Uint8Array(16)})}},'KEY_INVALID');
-    const r=await downloader.download({url,decryption:{experimentalGcm:true}});
+    const manifest=await downloader.inspect({url});
+    const probed=await downloader.inspect({url,probe:'minimal',allowKeyResolution:true,decryption:{experimentalGcm:true}});
+    if(manifest.transport.requestCount!==1||manifest.probe||probed.probe.status!=='complete'||
+       probed.probe.usage.resourceReads!==(kind==='fmp4'?2:1)||!probed.plan.capability?.supported)
+      throw Error('Unexpected '+kind+' inspection '+JSON.stringify(probed));
+    const samples=[];
+    const r=await downloader.download({
+      url,decryption:{experimentalGcm:true},progressIntervalMs:5,
+      onProgress:p=>samples.push(p),
+    });
     const bytes=new Uint8Array(await (await fetch(r.blobURL)).arrayBuffer());URL.revokeObjectURL(r.blobURL);
-    if(r.report.inputs[0].committed==='0')throw Error('No committed media');
+    const final=samples.at(-1);
+    if(final.phase!=='completed'||final.engine.bytesWritten!==String(bytes.length)||
+       final.receivedBytes!==String(BigInt(final.downloadedBytes)+BigInt(final.mapBytes))||
+       final.committedBytes!==r.report.inputs[0].committedBytes||
+       final.engine.downloads.bufferedBytes!=='0'||BigInt(final.committedBytes)<=0n)
+      throw Error('Invalid engine download metrics');
     let binary='';for(const byte of bytes)binary+=String.fromCharCode(byte);
     results.push({kind,data:btoa(binary),report:r.report});
   }
-  await reject({url:'/tampered/media.m3u8',decryption:{experimentalGcm:true}},'AUTHENTICATION_FAILED');
-  await reject({url:'/gcm/ts/media.m3u8',maxBytes:32,decryption:{experimentalGcm:true}},'RESOURCE_LIMIT_EXCEEDED');
+  const tampered=await downloader.inspect({url:location.origin+'/tampered/media.m3u8',probe:'minimal',allowKeyResolution:true,decryption:{experimentalGcm:true}}).catch(e=>e);
+  if(tampered.code!=='AUTHENTICATION_FAILED')throw Error('Invalid authentication result');
+  await reject({url:location.origin+'/tampered/media.m3u8',decryption:{experimentalGcm:true}},'AUTHENTICATION_FAILED');
+  await reject({url:location.origin+'/gcm/ts/media.m3u8',maxBytes:32,decryption:{experimentalGcm:true}},'RESOURCE_LIMIT_EXCEEDED');
   return results;
 };
 </script></body></html>

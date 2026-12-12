@@ -66,6 +66,7 @@ export function nodeTransport(
   entry: string,
   origins: readonly string[] = [],
   policy?: NodeRequestPolicy,
+  onRedirect?: () => void,
 ): HlsDownloaderBrowserRequestOptions {
   const entryOrigin = new URL(entry).origin;
   const trusted = originSet(origins);
@@ -78,6 +79,7 @@ export function nodeTransport(
           throw denied();
         const host = url.hostname.replace(/^\[|\]$/g, '');
         if (policy?.publicOnly && isIP(host) && !isPublicAddress(host)) throw denied();
+        if (hop) onRedirect?.();
         const headers = credentialHeaders(init.headers, url.origin, entryOrigin, trusted);
         let response: Response;
         try {

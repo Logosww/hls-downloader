@@ -11,3 +11,4 @@ export * from './multitrack';
 
 export { createTimelineRecorder } from './engine-timeline';
 export * from './capability';
+export * from './inspection';

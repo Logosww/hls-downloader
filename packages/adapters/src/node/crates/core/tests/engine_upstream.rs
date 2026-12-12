@@ -1,4 +1,4 @@
-//! Contract checks against the registry Engine API; no legacy execution helpers.
+//! Contract checks against the Engine API; no legacy execution helpers.
 use hls_engine::{crypto::key::*, playlist::*, *};
 use std::sync::{Arc, Mutex};
 struct Clock;
@@ -64,12 +64,29 @@ fn session(checkpoint: Option<EngineCheckpoint>) -> EngineSession {
 }
 #[tokio::test]
 async fn finite_eof_and_bounded_collection() {
-    let (bytes, report) = session(None)
+    let engine = session(None);
+    let handle = engine.handle();
+    let initial = handle.metrics();
+    assert_eq!(initial.scope(), "session");
+    assert_eq!(initial.inputs()[0].downloaded_bytes(), 0);
+    assert_eq!(initial.downloads(), &EngineDownloadStats::default());
+    let (bytes, report) = engine
         .into_bytes(8 * 1024 * 1024, OutputFormat::FragmentedMp4)
         .await
         .unwrap();
     assert!(bytes.windows(4).any(|w| w == b"moof"));
     assert_eq!(report.media().inputs()[0].committed(), 2);
+    let metrics = handle.metrics();
+    let input = &metrics.inputs()[0];
+    assert!(input.downloaded_bytes() > 0);
+    assert_eq!(input.downloaded_bytes(), input.committed_bytes());
+    assert_eq!(
+        input.committed_bytes(),
+        report.media().inputs()[0].committed_bytes()
+    );
+    assert_eq!(metrics.downloads(), report.media().download_stats());
+    assert_eq!(metrics.bytes_written(), report.media().bytes_written());
+    assert_eq!(metrics.bytes_written(), bytes.len() as u64);
     assert_eq!(
         session(None)
             .into_bytes(32, OutputFormat::FragmentedMp4)
@@ -103,10 +120,13 @@ async fn durable_checkpoint_roundtrip_and_offline_terminal_restore() {
     assert_eq!(value["schema_version"], 2);
     let cp: EngineCheckpoint = serde_json::from_value(value).unwrap();
     let before = std::fs::read(&path).unwrap();
-    session(Some(cp.clone()))
+    let restored = session(Some(cp.clone()))
         .write_recoverable_to_file(&path, RecoveryOptions::new(Arc::new(|_| Ok(()))))
         .await
         .unwrap();
+    assert_eq!(restored.media().inputs()[0].committed_bytes(), 0);
+    assert_eq!(restored.media().inputs()[0].downloaded_bytes(), 0);
+    assert_eq!(restored.media().bytes_written(), before.len() as u64);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     std::fs::write(&path, b"unrelated").unwrap();
     let error = session(Some(cp))

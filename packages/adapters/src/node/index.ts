@@ -1,3 +1,4 @@
+import { inspect } from '../inspect';
 import { nodeTransport } from './request';
 import { readBoundedResource } from '../bounded';
 import { extractPosterFromBytes } from './poster';
@@ -19,6 +20,7 @@ import { withOperation, exportSubtitles } from '../prepared';
 import {
   createAdapter,
   emitAdapterEvent,
+  getDownloadProgress,
   getAdapterGlobalOptionsFromInternal,
   HlsDownloaderEvent,
   selectBestVariant,
@@ -48,6 +50,7 @@ import {
 import {
   initFfmpeg,
   inspectRecoveryNative,
+  probeNative,
   queryCapabilityNative,
   continuousCreate,
   continuousCommand,
@@ -95,6 +98,7 @@ type NodeGlobalOptions = {
 function mergeFetchOptions(
   globalOptions: NodeGlobalOptions | null,
   options: Record<string, unknown>,
+  onRedirect?: () => void,
 ) {
   const callOptions = stripContext(options) as HlsDownloaderFetchOptions;
 
@@ -105,6 +109,7 @@ function mergeFetchOptions(
       callOptions.url,
       globalOptions?.trustedCredentialOrigins,
       globalOptions?.nodeRequestPolicy,
+      onRedirect,
     ),
   };
 }
@@ -481,6 +486,8 @@ const download: HlsDownloaderNodeAdapter['download'] = async function (
         { type: 'file', path: input, format: 'fmp4' },
         nodeRecordingBridge,
       );
+      const progress = getDownloadProgress(options);
+      if (progress) progress.phase = 'transcoding';
       emitAdapterEvent(this, options, HlsDownloaderEvent.STITCHING_SEGMENTS);
       const output = join(workDir, filename);
       ensureFfmpegLoaded(this, options);
@@ -718,6 +725,42 @@ const downloadSubtitleOutputs: NonNullable<HlsDownloaderNodeAdapter['downloadSub
 
 const nodeAdapter: HlsDownloaderNodeAdapter = createAdapter({
   name: 'NodeAdapter',
+  async inspect(options) {
+    const globals = getAdapterGlobalOptionsFromInternal<NodeGlobalOptions>(this, options);
+    return inspect(
+      this,
+      {
+        ...options,
+        headers: options.headers ?? globals?.download?.headers,
+        signal: options.signal ?? globals?.download?.signal,
+        maxRetry: options.maxRetry ?? globals?.download?.maxRetry,
+      },
+      (redirect) => mergeFetchOptions(globals, options, redirect).browserRequest,
+      (request, read, resolve, abort) => {
+        if (typeof probeNative !== 'function')
+          throw new HlsDownloaderError(
+            HlsDownloaderErrorCode.BRIDGE_VERSION_MISMATCH,
+            'Probe unavailable',
+          );
+        return probeNative(
+          request,
+          async (err, value) => {
+            if (err) throw err;
+            const bytes = await read(value);
+            return bytes && Buffer.from(bytes);
+          },
+          async (err, value) => {
+            if (err) throw err;
+            const reply = await resolve(value);
+            return { ...reply, key: Buffer.from(reply.key) };
+          },
+          (err, value) => {
+            if (!err) abort(value);
+          },
+        );
+      },
+    );
+  },
   async queryCapability(query) {
     return checkRecording(queryCapabilityNative(JSON.stringify(query)));
   },
@@ -800,7 +843,8 @@ const nodeRecordingBridge: RecordingBridgeFactory = async (
       request,
       async (err: Error | null, value: string) => {
         if (err) throw err;
-        return Buffer.from(await read(value));
+        const bytes = await read(value);
+        return bytes && Buffer.from(bytes);
       },
       async (err: Error | null, value: [Buffer, string]) => {
         if (err) throw err;

@@ -1,3 +1,4 @@
+import type { HlsDownloadProgress } from '../packages/shared/src/index';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -116,7 +117,9 @@ for (const [name, adapter] of [
           const d = new HlsDownloader({ adapter });
           const filename = resolve(`${basename(dir)}-${serial++}.mp4`);
           outputs.push(filename);
+          const samples: HlsDownloadProgress[] = [];
           const options = {
+            onProgress: (p: HlsDownloadProgress) => samples.push(p),
             url: server.origin + (c.rotating ? '/master.m3u8' : '/media.m3u8'),
             filename,
             timeline: { aacOverlapRepair: c.repair },
@@ -142,6 +145,17 @@ for (const [name, adapter] of [
             const result = (await pending) as Awaited<ReturnType<typeof d.download>>;
             if (c.expected === 'strict') expect(result.report?.aacRepairs).toBeUndefined();
             else expect(BigInt(result.report!.aacRepairs![0]!.correctedFrames)).toBeGreaterThan(0n);
+            const bytes = String(media('segment-00.ts').length + media('segment-01.ts').length);
+            expect(samples.at(-1)).toMatchObject({
+              phase: 'completed',
+              receivedBytes: bytes,
+              downloadedBytes: bytes,
+              committedBytes: bytes,
+              cacheHits: c.expected === 'strict' ? 0 : 2,
+            });
+            expect(
+              samples.filter((p) => p.phase === 'completed' || p.phase === 'failed'),
+            ).toHaveLength(1);
             const path = join(dir, 'verify.mp4');
             writeFileSync(
               path,

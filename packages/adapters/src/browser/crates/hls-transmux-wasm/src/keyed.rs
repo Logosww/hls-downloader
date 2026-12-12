@@ -30,7 +30,8 @@ impl wire::Host for Host {
         let receiver = invoke_local(self.read, vec![JsValue::from_str(&r)]);
         Box::pin(async move {
             match receiver.await {
-                Ok(Ok(JsValueResult::Bytes(b))) => Ok(b),
+                Ok(Ok(JsValueResult::Bytes(b))) => Ok(Some(b)),
+                Ok(Ok(JsValueResult::Written)) => Ok(None),
                 _ => Err(hls_engine::Error::Http("read bridge failed".into())),
             }
         })
@@ -160,4 +161,23 @@ impl BrowserRecording {
 #[wasm_bindgen]
 pub fn query_capability_browser(request: String) -> String {
     wire::capability::query(&request)
+}
+
+#[wasm_bindgen]
+pub async fn probe_browser(
+    request: String,
+    read: Function,
+    resolve: Function,
+    abort: Function,
+) -> String {
+    let read = CallbackRegistration::new(read);
+    let resolve = CallbackRegistration::new(resolve);
+    let abort = CallbackRegistration::new(abort);
+    let host = Arc::new(Host {
+        read: read.0,
+        resolve: resolve.0,
+        abort: abort.0,
+        start: monotonic_ms(),
+    });
+    wire::inspection::run(&request, host).await.to_string()
 }

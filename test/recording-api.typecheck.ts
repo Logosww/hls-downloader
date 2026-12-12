@@ -6,6 +6,17 @@ const node = new HlsDownloader({ adapter: NodeAdapter });
 const blob = browser.startRecording({
   url: 'https://example.test/live.m3u8',
   output: { type: 'blob', maxBytes: 1024 },
+  progressIntervalMs: 100,
+  onProgress(p) {
+    const received: string = p.receivedBytes;
+    const slots: number | undefined = p.engine?.downloads.inFlight;
+    // @ts-expect-error Byte counts retain precision across the JS bridge.
+    const committed: number = p.committedBytes;
+    void [received, slots, committed];
+  },
+  onEvent(event) {
+    if (event.type === 'progress') BigInt(event.input.downloadedBytes);
+  },
 });
 blob.result.then((r) => {
   const b: Blob = r.blob;
@@ -16,6 +27,8 @@ const file = node.startRecording({
   output: { type: 'file', path: 'capture.mp4' },
 });
 file.result.then((r) => {
+  BigInt(r.report.downloads.peakBufferedBytes);
+  BigInt(r.report.inputs[0]!.mapBytes);
   const path: string = r.filePath;
   void path;
 });
@@ -40,3 +53,17 @@ browser.startRecording({
 });
 // @ts-expect-error Node recording does not expose Browser Blob output
 node.startRecording({ url: 'https://example.test/a', output: { type: 'blob', maxBytes: 1024 } });
+browser
+  .inspect({
+    url: 'https://example.test/live.m3u8',
+    probe: 'minimal',
+    browserRequest: { credentials: 'include' },
+    probeLimits: { maxResourceReads: 2 },
+  })
+  .then((result) => {
+    const count: string | undefined = result.probe?.usage.mediaBytes;
+    const decision: boolean | undefined = result.plan.capability?.supported;
+    void [count, decision];
+  });
+// @ts-expect-error Inspection has no output writer or download progress.
+node.inspect({ url: 'https://example.test/live.m3u8', onProgress: () => {} });

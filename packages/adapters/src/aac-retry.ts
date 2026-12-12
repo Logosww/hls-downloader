@@ -2,6 +2,7 @@ import {
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
   type HlsAacOverlapRepair,
+  type DownloadProgressTracker,
 } from '@hls-downloader/shared';
 import type { RecordingBridgeFactory } from './recording';
 import { assertActive } from './browser/request';
@@ -12,6 +13,7 @@ export async function withAacOverlapRetry<T>(
   options: Exclude<HlsAacOverlapRepair, false> | undefined,
   signal: AbortSignal | undefined,
   run: (factory: RecordingBridgeFactory) => Promise<T>,
+  progress?: DownloadProgressTracker,
 ): Promise<T> {
   const cache = new Map<string, Uint8Array>();
   const budget = options?.maxCacheBytes ?? 256 * 1024 * 1024;
@@ -51,11 +53,12 @@ export async function withAacOverlapRetry<T>(
               Code.RESOURCE_LIMIT_EXCEEDED,
               'Cached resource exceeds read limit',
             );
+          if (progress && !r.subtitle) progress.cacheHits++;
           return saved.slice();
         }
         const bytes = await read(text);
         check();
-        if (!retry && complete) {
+        if (bytes && !retry && complete) {
           if (bytes.byteLength > budget - size) {
             complete = false;
             cache.clear();

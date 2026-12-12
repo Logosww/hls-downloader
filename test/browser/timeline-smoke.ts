@@ -62,10 +62,12 @@ try {
   const native = JSON.parse(readFileSync(resolve(root, 'test-results/timeline-wasm.json'), 'utf8'));
   assert.equal(results.length, timelineCases.length);
   // Descriptor byte accounting includes origin/path lengths, which differ between
-  // the Node fixture server and Vite. Media, clocks and other peaks must match.
+  // the Node fixture server and Vite. Ready buffer peaks depend on response order.
   const normalize = (value: any) => {
     const copy = structuredClone(value);
     delete copy.report.peaks.queuedMetadataBytes;
+    assert.ok(BigInt(copy.report.downloads.peakBufferedBytes) <= 64n * 1024n * 1024n);
+    delete copy.report.downloads.peakBufferedBytes;
     return copy;
   };
   for (const result of results)

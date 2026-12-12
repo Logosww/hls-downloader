@@ -3,6 +3,7 @@ import {
   HlsDownloaderErrorCode as Code,
   HlsDownloaderEvent as Event,
   emitAdapterEvent,
+  getDownloadProgress,
 } from '@hls-downloader/shared';
 import type {
   HlsDownloaderAdapterInternal,
@@ -11,7 +12,7 @@ import type {
   HlsDecryptionProgress,
 } from '@hls-downloader/shared';
 import { assertActive, cancellable } from './browser/request';
-import { readBoundedResource } from './bounded';
+import { readBoundedResource, ResourceByteLimit, type RequestBudget } from './bounded';
 import {
   checkEngineResult,
   type SelectedMedia,
@@ -52,7 +53,7 @@ export const decryptionProfile = Object.freeze({
 export type KeyReply = { status: string; key: Uint8Array; version?: string; ttl?: string };
 export type KeyedEngine = (
   request: string,
-  read: (request: string) => Promise<Uint8Array>,
+  read: (request: string) => Promise<Uint8Array | undefined>,
   write: (bytes: Uint8Array, index?: string) => Promise<void>,
   resolve: (request: string) => Promise<KeyReply>,
   abort: (id: string) => void,
@@ -74,19 +75,7 @@ const defaults = {
   cachedKeys: 8,
   keyWaiters: 2,
 };
-let nextScope = 0;
-export async function executeKeyed(
-  adapter: HlsDownloaderAdapterInternal,
-  options: RequestOptions & { signal: AbortSignal },
-  media: SelectedMedia,
-  engine: KeyedEngine,
-  mode: string,
-  write: (bytes: Uint8Array, index?: string) => Promise<void>,
-  output?: string,
-  control?: import('@hls-downloader/shared').HlsOutputControl,
-): Promise<EngineBridgeResult> {
-  if (options.transcode !== undefined)
-    throw new HlsDownloaderError(Code.UNSUPPORTED_OUTPUT, 'Encrypted input cannot be transcoded');
+export function keyedOptions(options: RequestOptions) {
   const limits = {
     ...defaults,
     ...Object.fromEntries(
@@ -113,6 +102,24 @@ export async function executeKeyed(
     )
   )
     throw new HlsDownloaderError(Code.KEY_INVALID, 'Invalid key format configuration');
+  return { limits, formats };
+}
+let nextScope = 0;
+export async function executeKeyed(
+  adapter: HlsDownloaderAdapterInternal,
+  options: RequestOptions & { signal: AbortSignal },
+  media: SelectedMedia,
+  engine: KeyedEngine,
+  mode: string,
+  write: (bytes: Uint8Array, index?: string) => Promise<void>,
+  output?: string,
+  control?: import('@hls-downloader/shared').HlsOutputControl,
+  inspection?: { budget: RequestBudget; fields: object },
+): Promise<EngineBridgeResult> {
+  if (options.transcode !== undefined)
+    throw new HlsDownloaderError(Code.UNSUPPORTED_OUTPUT, 'Encrypted input cannot be transcoded');
+  const { limits, formats } = keyedOptions(options);
+  const progress = getDownloadProgress(options);
   const scope = `keyed-${++nextScope}`;
   const controllers = new Map<string, AbortController>();
   let active = true;
@@ -143,6 +150,7 @@ export async function executeKeyed(
   try {
     const result = await engine(
       JSON.stringify({
+        ...inspection?.fields,
         wireVersion: 4,
         experimentalGcm: options.decryption?.experimentalGcm ?? false,
         timeline: options.timeline,
@@ -171,10 +179,20 @@ export async function executeKeyed(
                   signal,
                   Code.SEGMENT_FETCH_FAILED,
                   options.browserRequest,
+                  r.subtitle ? undefined : progress,
+                  inspection?.budget,
                 )
               ).bytes,
           );
         } catch (error) {
+          // Signal the Source session limit separately from a transport or hard-limit failure.
+          if (
+            inspection &&
+            r.offset == null &&
+            Number(r.maxBytes) < limits.resourceBytes &&
+            error instanceof ResourceByteLimit
+          )
+            return undefined;
           if (
             !options.signal.aborted &&
             error instanceof HlsDownloaderError &&
@@ -229,13 +247,16 @@ export async function executeKeyed(
                       signal,
                       Code.KEY_RESOLUTION_FAILED,
                       options.browserRequest,
+                      undefined,
+                      inspection?.budget,
                     )
                   ).bytes,
                 };
               } catch (error) {
                 if (
                   error instanceof HlsDownloaderError &&
-                  error.code === Code.REQUEST_POLICY_DENIED
+                  (error.code === Code.REQUEST_POLICY_DENIED ||
+                    error.code === Code.RESOURCE_LIMIT_EXCEEDED)
                 )
                   originalError ??= error;
                 return {
@@ -257,7 +278,7 @@ export async function executeKeyed(
                 (!Number.isSafeInteger(reply.expiresInMs) || reply.expiresInMs < 0))
             )
               return { ...empty, status: 'invalid' };
-            if ((options as Record<string, unknown>).resume && !reply.version)
+            if (!inspection && (options as Record<string, unknown>).resume && !reply.version)
               return { ...empty, status: 'invalid' };
             assertActive(signal);
             return {
@@ -303,7 +324,10 @@ export async function executeKeyed(
         }),
     );
     try {
-      const checked = checkEngineResult(camelCaseReport(JSON.parse(result)));
+      const value = camelCaseReport(JSON.parse(result));
+      const metrics = value.metrics ?? value.report;
+      if (progress && metrics?.downloads) progress.report(metrics);
+      const checked = checkEngineResult(value);
       if (originalError) throw originalError;
       assertActive(options.signal);
       return checked;
@@ -311,6 +335,7 @@ export async function executeKeyed(
       if (originalError instanceof HlsDownloaderError && error instanceof HlsDownloaderError)
         originalError = new HlsDownloaderError(originalError.code, originalError.message, {
           ...error,
+          reason: originalError.reason ?? error.reason,
           status: originalError.status,
           attempt: originalError.attempt,
         });

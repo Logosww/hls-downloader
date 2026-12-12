@@ -1,14 +1,14 @@
 use super::*;
 use hls_engine::crypto::sample::{SampleError, SampleErrorKind};
 fn key_code(e: &KeyError) -> &'static str {
-    match e.kind() {
+    key_kind(e.kind(), e.provider_failure().map(|p| p.kind()))
+}
+pub(super) fn key_kind(kind: KeyErrorKind, provider: Option<ProviderFailureKind>) -> &'static str {
+    match kind {
         KeyErrorKind::Unavailable => "KEY_UNAVAILABLE",
         KeyErrorKind::InvalidKey => "KEY_INVALID",
         KeyErrorKind::Expired => "KEY_EXPIRED",
-        KeyErrorKind::Provider
-            if e.provider_failure()
-                .is_some_and(|p| p.kind() == ProviderFailureKind::InvalidResponse) =>
-        {
+        KeyErrorKind::Provider if provider == Some(ProviderFailureKind::InvalidResponse) => {
             "KEY_INVALID"
         }
         KeyErrorKind::Provider => "KEY_RESOLUTION_FAILED",
@@ -22,7 +22,10 @@ pub fn sample_code(e: &SampleError) -> &'static str {
     if let Some(k) = e.key_error() {
         return key_code(k);
     }
-    match e.kind() {
+    sample_kind(e.kind())
+}
+pub(super) fn sample_kind(kind: SampleErrorKind) -> &'static str {
+    match kind {
         SampleErrorKind::Unsupported => "UNSUPPORTED_ENCRYPTION",
         SampleErrorKind::InvalidMetadata => "ENCRYPTION_INVALID",
         SampleErrorKind::Key => "KEY_RESOLUTION_FAILED",
@@ -36,7 +39,10 @@ pub fn resource_code(e: &ResourceError) -> &'static str {
     if let Some(k) = e.key_error() {
         return key_code(k);
     }
-    match e.kind() {
+    resource_kind(e.kind())
+}
+pub(super) fn resource_kind(kind: ResourceErrorKind) -> &'static str {
+    match kind {
         ResourceErrorKind::Read => "SEGMENT_FETCH_FAILED",
         ResourceErrorKind::ResourceTooLarge | ResourceErrorKind::BudgetExceeded => {
             "RESOURCE_LIMIT_EXCEEDED"

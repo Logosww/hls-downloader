@@ -325,9 +325,67 @@ document.querySelector('#save').addEventListener('click', async () => {
 document.querySelector('#cancel').addEventListener('click', () => controller.abort());
 ```
 
+## 下载预检
+
+`inspect(options: HlsInspectOptions)` 返回 `Promise<HlsInspection>`。默认只读取选定画质和音轨所需的清单。显式传入 `probe: 'minimal'` 后，从每份快照的起点读取初始化数据和媒体。预检不会刷新直播清单、创建输出或发送下载进度。后续下载独立计数。
+
+```ts
+const manifest = await downloader.inspect({ url });
+console.log(manifest.masters, manifest.inputs);
+
+const result = await downloader.inspect({
+  url,
+  probe: 'minimal',
+  probeLimits: { maxResourceReads: 4, maxTotalBytes: 8 * 1024 * 1024 },
+  output: 'writable',
+  timeoutMs: 10_000,
+});
+for (const input of result.probe!.inputs) {
+  console.log(input.inputId, input.stopReason, input.tracks);
+}
+console.log(result.plan.capability, result.transport);
+```
+
+- `masters` 列出沿途各级主清单的画质、选中索引和可选轨道。`inputs` 列出各输入的快照时长（秒）、分片数、GAP 数、媒体类型和声明的加密方法。`variant` 和 `audio` 的选法与下载相同。选择多路外置音频时，传入带唯一公开 ID 的 `audioTracks`，并用 `embeddedAudio` 选择保留（`keep`）或排除（`exclude`）内嵌音频。两项都省略时自动选音轨。预检不读取字幕正文。
+- `estimatedTotalBytes` 只估算有限媒体的输入量。`estimateBasis` 标明依据，优先累加媒体字节范围，单路输入也可按声明带宽和时长粗估。未提供估算或编码声明时，对应信息未知。
+- 默认没有 `probe`。状态为 `complete` 时，已在检查位置取得选中轨道的配置和样本证据。`partial` 保留已取得的证据，各输入通过 `stopReason` 说明停止原因，如 `read_limit`、`byte_limit` 或 `key_required`。`unsupported` 表示确认存在不支持的特性。可查阅 `issue`、`positions` 和 `tracks`。字节数和序列号使用十进制字符串。
+- `plan.output` 在浏览器默认推荐 `writable`，在 Node 对已结束的输入推荐 `file-mp4`，对仍在更新的输入推荐 `file-fmp4`。可指定 `output`、`playbackTarget`、`resume` 或浏览器 Blob 容量 `maxBytes` 验证具体组合。证据充足时，`plan.capability` 返回引擎能力判断和拒绝原因，否则为 `null`。支持直接转封装时 `transcodeRequired` 为 `false`，其余情况保留未知。恢复条件见 `resumeSupported` 和 `resumeRequirements`。后续分片、密钥可用性、时间轴兼容性和实际播放仍需运行时验证。
+
+### 预检预算与凭据
+
+请求沿用现有请求头、凭据范围、请求策略、重试设置和 `signal`。即使提供了自定义 `decryption.keyResolver`，也要显式传入 `allowKeyResolution: true` 才能访问密钥。已有加密选项和资源限制继续生效。输入 ID 和清单标签会作为公开元数据返回。
+
+- `probeLimits` 默认每路尝试 2 个分片、检查 32 个描述符，所有输入合计最多逻辑读取 8 次、交付 32 MiB，每次解封装最多 65,536 个样本、64 MiB 样本数据。分别用 `maxSegmentsPerInput`、`maxDescriptorsPerInput`、`maxResourceReads`、`maxTotalBytes`、`maxSamples` 和 `maxSampleBytes` 调整。`probe.usage` 分别统计解密前交付的 MAP 和媒体字节。
+- 宿主默认限制为 `maxRequests: 32`、`maxReceivedBytes: 67108864`、`timeoutMs: 30000`。`transport` 统计请求次数、重试和实际读取的响应体字节，包括清单、内置 HTTP 取钥以及 Range 回退的完整响应。Node 逐跳统计重定向。浏览器内部重定向和自定义密钥解析器内部发出的请求无法单独统计。
+- 宿主超出预算时抛出 `RESOURCE_LIMIT_EXCEEDED`，`reason` 指明触发的限制。取消时抛出 `ABORTED`。读取失败、媒体损坏和认证失败均抛出类型化错误。引擎错误的 `probeFailure` 包含阶段、分片位置和错误类别。
+
+## 下载进度
+
+在单次下载、流式输出、多轨导出或录制时传入 `onProgress` 即可启用采样。默认关闭。`progressIntervalMs` 接受不超过 2147483647 的正整数，默认 250 毫秒。原有 `onEvent` 分片计数保持不变。
+
+```ts
+const result = await downloader.download({
+  url,
+  progressIntervalMs: 500,
+  onProgress(p) {
+    console.log(p.operationId, p.phase, p.receivedBytes, p.committedBytes);
+    if (p.engine) console.log(p.engine.downloads.ready, p.engine.bytesWritten);
+  },
+});
+console.log(result.report?.downloads.peakBufferedBytes);
+```
+
+采样开始后，`HlsDownloadProgress` 包含耗时 `elapsedMs`，并以一次 `completed`、`cancelled` 或 `failed` 更新结束。下载不会等待回调。请等待操作的 Promise 确认输出完成，包括 Writable 关闭或转码结束。aria2 路径不提供引擎采样。字节数均为十进制字符串，精确计算使用 `BigInt`。
+
+- `receivedBytes` 统计实际读取的媒体和初始化资源响应体，包含失败尝试和 Range 回退到整段响应时额外读取的字节。`activeRequests`、`retryCount`、`cacheHits` 分别表示在途请求数、HTTP 重试次数和宿主资源缓存命中次数。清单、密钥、字幕和缓存重放不增加接收量。
+- `downloadedBytes` 统计通过校验后按序消费的媒体，`committedBytes` 统计逻辑提交的媒体。两者均按解密前选中范围的长度计算，初始化资源单列为 `mapBytes`。操作汇总会去除 AAC 自动修复时重复消费的缓存前缀。
+- `speed` 在采样达到 250 毫秒后给出近期按序消费速度，单位为字节/秒。仅当完整有限下载无需恢复，且所有媒体分片都声明字节范围时，才提供 `estimatedTotalBytes`。总量已知且速度为正时，`eta` 估算剩余下载秒数。
+- `engine` 是可选的会话快照。`engine.inputs[]`、录制进度事件和 `report.inputs[]` 均提供上述三项输入字节数。恢复时输入字节从本次会话重新统计，分片数和输出量可能包含历史数据。`engine.bytesWritten` 是引擎输出的绝对值，MP4 收尾时可能修正。转码时该值对应中间文件或 Blob。
+- `engine.downloads` 提供共享预取窗口的在途和就绪槽位数（`inFlight`、`ready`）、预留字节、就绪缓冲字节及峰值（`reservedBytes`、`bufferedBytes`、`peakBufferedBytes`）。引擎槽位与 HTTP 请求独立计数。串行模式窗口各项均为零。即使未启用采样，窗口释放后 `report.downloads` 仍保留峰值。
+
 ## 统一 Engine 输出
 
-所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.4.0`，保留现有方法名。
+所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.5.0`，保留现有方法名。
 FFmpeg/WebCodecs 仍负责独立的转码路径。有限下载要求每个选定输入均有 ENDLIST；
 `startRecording()` 和 `startMultiTrackRecording()` 支持 Live/EVENT 清单刷新。
 

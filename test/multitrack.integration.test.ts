@@ -1,3 +1,4 @@
+import type { HlsDownloadProgress } from '../packages/shared/src/index';
 import { createHash } from 'node:crypto';
 import { canonicalMp4 } from './fixtures/mp4';
 import { afterAll, expect, it, describe } from 'vitest';
@@ -53,7 +54,9 @@ for (const embeddedAudio of ['keep', 'exclude'] as const)
       for (const [name, adapter] of adapters) {
         const chunks: Uint8Array[] = [];
         let closed = false;
+        const samples: HlsDownloadProgress[] = [];
         const result = await new HlsDownloader({ adapter }).downloadMultiTrack({
+          onProgress: (p) => samples.push(p),
           url: server.origin + '/master.m3u8',
           ...multiTrackSelection,
           embeddedAudio,
@@ -70,6 +73,17 @@ for (const embeddedAudio of ['keep', 'exclude'] as const)
           },
         });
         expect(closed).toBe(true);
+        const inputs = result.report.inputs;
+        expect(inputs.map((i) => i.inputId).sort()).toEqual(['english', 'japanese', 'primary']);
+        const media = inputs.reduce((sum, i) => sum + BigInt(i.committedBytes), 0n);
+        const maps = inputs.reduce((sum, i) => sum + BigInt(i.mapBytes), 0n);
+        expect(samples.at(-1)).toMatchObject({
+          phase: 'completed',
+          committedBytes: String(media),
+          downloadedBytes: String(media),
+          mapBytes: String(maps),
+          receivedBytes: String(media + maps),
+        });
         expect(result.report.tracks).toHaveLength(embeddedAudio === 'keep' ? 6 : 5);
         expect(result.report.tracks.filter((t) => t.kind === 'subtitle')).toHaveLength(2);
         expect(result.report.subtitleReports.length).toBeGreaterThanOrEqual(4);
@@ -129,7 +143,12 @@ for (const embeddedAudio of ['keep', 'exclude'] as const)
           ['-v', 'error', '-xerror', '-i', file, '-map', '0:v', '-map', '0:a', '-f', 'null', '-'],
           { stdio: 'pipe' },
         );
-        const { peaks: _peaks, configurationId: _configurationId, ...report } = result.report;
+        const {
+          peaks: _peaks,
+          downloads: _downloads,
+          configurationId: _configurationId,
+          ...report
+        } = result.report;
         results.push({
           hash: createHash('sha256').update(canonicalMp4(bytes)).digest('hex'),
           report,
@@ -496,7 +515,12 @@ for (const c of timelineCases.filter(
         expect(result.report.outputs.length).toBe(closed);
         expect(closed).toBe(c.name === 'config-split' ? 2 : 1);
         expect(result.report.tracks.length).toBeGreaterThan(0);
-        const { configurationId: _configurationId, peaks: _peaks, ...report } = result.report;
+        const {
+          configurationId: _configurationId,
+          peaks: _peaks,
+          downloads: _downloads,
+          ...report
+        } = result.report;
         reports.push(report);
       }
       expect(reports[0]).toEqual(reports[1]);

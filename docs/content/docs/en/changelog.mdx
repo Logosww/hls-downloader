@@ -8,6 +8,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.5.0] - Unreleased
+
+### Added
+
+- Downloads and recordings support `onProgress` and `progressIntervalMs` for transfer, input and output progress. Engine reports and recording events expose per-input byte counts, and reports include the prefetch buffer peak.
+- `inspect()` reads playlists by default. Use `probe: 'minimal'` to verify tracks and codecs within a budget and check output compatibility.
+
 ## [4.4.0] - 2026-11-25
 
 ### Added

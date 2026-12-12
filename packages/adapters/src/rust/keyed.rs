@@ -18,6 +18,8 @@ use std::{
 
 #[path = "continuous.rs"]
 pub mod continuous;
+#[path = "inspection.rs"]
+pub mod inspection;
 #[path = "multitrack.rs"]
 pub mod multitrack;
 #[path = "subtitle.rs"]
@@ -25,7 +27,8 @@ pub mod subtitle;
 #[path = "timeline.rs"]
 pub mod timeline;
 
-pub type ReadFuture = Pin<Box<dyn Future<Output = hls_engine::SourceResult<Vec<u8>>> + Send>>;
+pub type ReadFuture =
+    Pin<Box<dyn Future<Output = hls_engine::SourceResult<Option<Vec<u8>>>> + Send>>;
 pub trait Host: Send + Sync {
     fn read(&self, request: String) -> ReadFuture;
     fn resolve(&self, request: String) -> KeyFuture<Reply>;
@@ -74,6 +77,43 @@ pub struct Request {
     pub encrypted_ranges: String,
     #[serde(default)]
     pub experimental_gcm: bool,
+}
+impl Request {
+    fn resources(&self) -> ResourceOptions {
+        ResourceOptions::default()
+            .with_sample_limit(self.limits.samples)
+            .with_limits(
+                self.limits.resource_bytes,
+                self.limits.waiting_bytes,
+                self.limits.resources,
+            )
+            .with_encrypted_ranges(if self.encrypted_ranges == "complete-resources" {
+                EncryptedRangePolicy::CompleteResources
+            } else {
+                EncryptedRangePolicy::Reject
+            })
+    }
+    fn keys(&self, host: Arc<dyn Host>) -> std::result::Result<KeySession, Value> {
+        KeySession::new(
+            self.operation_id.clone(),
+            self.scope.clone(),
+            Arc::new(Provider(host.clone())),
+            Arc::new(Clock(host)),
+            KeySessionOptions::default()
+                .with_limits(
+                    self.limits.key_requests,
+                    self.limits.cached_keys,
+                    self.limits.key_waiters,
+                )
+                .with_formats(
+                    self.key_formats
+                        .iter()
+                        .map(|f| KeyFormatSupport::new(&f.format, f.versions.clone()))
+                        .collect(),
+                ),
+        )
+        .map_err(|_| error("KEY_INVALID", "options"))
+    }
 }
 fn location(l: &SourceLocation) -> String {
     match l {
@@ -162,6 +202,7 @@ impl KeyClock for Clock {
 }
 struct SourceHost {
     host: Arc<dyn Host>,
+    subtitle: bool,
     cap: u64,
     ids: Mutex<Vec<String>>,
     next: Arc<AtomicU32>,
@@ -185,6 +226,7 @@ impl Source for SourceHost {
         Some(Arc::new(Self {
             host: self.host.clone(),
             cap: o.max_resource_bytes().unwrap_or(self.cap),
+            subtitle: self.subtitle,
             ids: Mutex::new(Vec::new()),
             next: self.next.clone(),
         }))
@@ -212,9 +254,19 @@ impl Source for SourceHost {
             host: self.host.clone(),
             id: id.clone(),
         };
-        let future=self.host.read(json!({"requestId":id,"url":location(l),"offset":r.map(|r|r.offset.to_string()),"length":r.map(|r|r.length.to_string()),"maxBytes":self.cap.to_string()}).to_string());
+        let future = self.host.read(
+            json!({
+                "requestId":id, "url":location(l), "subtitle":self.subtitle,
+                "offset":r.map(|r|r.offset.to_string()), "length":r.map(|r|r.length.to_string()),
+                "maxBytes":self.cap.to_string()
+            })
+            .to_string(),
+        );
         Box::pin(async move {
-            let result = future.await;
+            // An undefined reply means the bounded reader hit this session's byte limit.
+            let result = future
+                .await
+                .and_then(|bytes| bytes.ok_or_else(|| Error::resource_limit_exceeded(self.cap)));
             self.ids.lock().unwrap().retain(|i| i != &lease.id);
             drop(lease);
             result
