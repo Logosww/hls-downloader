@@ -1,10 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
-import HlsDownloader, { HlsDownloaderEvent } from '@hls-downloader/core';
+import HlsDownloader from '@hls-downloader/core';
 import { BrowserAdapter } from '@hls-downloader/adapters/browser';
 import type { HlsDownloaderBrowserTranscodeOptions } from '@hls-downloader/adapters/browser';
 import type {
+  HlsDownloadProgress,
   VariantSelectOptions,
   HlsMultiTimelineOptions,
   HlsTimelineMap,
@@ -37,7 +38,6 @@ const serverHasFilePicker = () => false;
 export type DownloadTaskStatus =
   | 'queued'
   | 'downloading'
-  | 'saving'
   | 'completed'
   | 'failed'
   | 'saved'
@@ -49,7 +49,7 @@ export type DownloadTask = {
   title: string;
   filename: string;
   previewSrc: string;
-  percentage: number;
+  progress?: HlsDownloadProgress;
   status: DownloadTaskStatus;
   blobURL?: string;
   outputMode?: 'browser' | 'file';
@@ -59,7 +59,6 @@ export type DownloadTask = {
   transcode?: HlsDownloaderBrowserTranscodeOptions;
   multiTrack?: WebMultiTrackConfig;
   multiTrackReport?: HlsMultiTrackReport;
-  multiTrackBytes?: string;
   timeline?: HlsMultiTimelineOptions;
   timelineMap?: HlsTimelineMap;
   outputs?: TaskOutput[];
@@ -136,48 +135,7 @@ export function useDownloadManager(maxConcurrent = 3) {
     hasDirectoryPicker,
     serverHasFilePicker,
   );
-  const [downloader] = useState(
-    // The constructor only registers this callback; library events run after render.
-    // react-doctor-disable-next-line react-hooks-js/refs
-    () =>
-      new HlsDownloader({
-        adapter: BrowserAdapter,
-        onEvent(event, payload) {
-          const id = payload.operationId;
-          if (
-            !mounted.current ||
-            !controllers.current.has(id) ||
-            controllers.current.get(id)?.signal.aborted
-          )
-            return;
-          if (event === HlsDownloaderEvent.STARTING_DOWNLOAD) {
-            dispatch({ type: 'update', id, patch: { status: 'downloading', percentage: 1 } });
-          } else if (event === HlsDownloaderEvent.DOWNLOADING_SEGMENTS) {
-            const total = Math.max(1, payload.total ?? 1);
-            const percentage = Math.floor(((payload.completed ?? 0) / total) * 80);
-            dispatch({
-              type: 'update',
-              id,
-              patch: { status: 'downloading', percentage: Math.min(80, Math.max(1, percentage)) },
-            });
-          } else if (event === HlsDownloaderEvent.STITCHING_SEGMENTS) {
-            const total = Math.max(1, payload.total ?? 1);
-            const percentage = 80 + Math.floor(((payload.completed ?? 0) / total) * 20);
-            dispatch({
-              type: 'update',
-              id,
-              patch: {
-                status:
-                  tasksRef.current.find((task) => task.id === id)?.outputMode === 'file'
-                    ? 'saving'
-                    : 'downloading',
-                percentage: Math.min(99, Math.max(80, percentage)),
-              },
-            });
-          }
-        },
-      }),
-  );
+  const [downloader] = useState(() => new HlsDownloader({ adapter: BrowserAdapter }));
 
   useEffect(() => {
     tasksRef.current = tasks;
@@ -204,6 +162,17 @@ export function useDownloadManager(maxConcurrent = 3) {
         timeline: task.timeline,
         operationId: task.id,
         signal: controller.signal,
+        onProgress(progress: HlsDownloadProgress) {
+          if (
+            !mounted.current ||
+            controller.signal.aborted ||
+            controllers.current.get(task.id) !== controller ||
+            progress.operationId !== task.id
+          )
+            return;
+          // Only the resolved download can mark a task complete and expose its output.
+          dispatch({ type: 'update', id: task.id, patch: { progress } });
+        },
       };
       const fileOutput = createTimelineFileOutput({
         filename: task.filename,
@@ -232,26 +201,6 @@ export function useDownloadManager(maxConcurrent = 3) {
                 : split
                   ? { type: 'writables', acquire: memoryOutput!.acquire }
                   : { type: 'blob', maxBytes },
-            onEvent(event) {
-              if (
-                !mounted.current ||
-                controller.signal.aborted ||
-                !controllers.current.has(task.id)
-              )
-                return;
-              if (event.type === 'progress')
-                dispatch({
-                  type: 'update',
-                  id: task.id,
-                  patch: { multiTrackBytes: event.bytesWritten },
-                });
-              if (event.type === 'state' && ['running', 'finalizing'].includes(event.state))
-                dispatch({
-                  type: 'update',
-                  id: task.id,
-                  patch: { status: event.state === 'finalizing' ? 'saving' : 'downloading' },
-                });
-            },
           });
           if ('blob' in result && result.blob instanceof Blob)
             memoryOutput!.outputs.push({
@@ -276,7 +225,6 @@ export function useDownloadManager(maxConcurrent = 3) {
             id: task.id,
             patch: {
               status: task.outputMode === 'file' ? 'saved' : 'completed',
-              percentage: 100,
               multiTrackReport: result.report,
               outputs:
                 task.outputMode === 'file'
@@ -301,7 +249,6 @@ export function useDownloadManager(maxConcurrent = 3) {
               id: task.id,
               patch: {
                 status: 'saved',
-                percentage: 100,
                 timelineMap: report,
                 outputs: result.report.outputs.map(({ index }) => ({
                   index,
@@ -326,7 +273,6 @@ export function useDownloadManager(maxConcurrent = 3) {
               id: task.id,
               patch: {
                 status: 'completed',
-                percentage: 100,
                 timelineMap: report,
                 outputs: result.outputs.map((output) => ({
                   index: output.index,
@@ -347,7 +293,7 @@ export function useDownloadManager(maxConcurrent = 3) {
           }
           await downloader.downloadToWritable(options, writable);
           if (!mounted.current || controller.signal.aborted) return;
-          dispatch({ type: 'update', id: task.id, patch: { percentage: 100, status: 'saved' } });
+          dispatch({ type: 'update', id: task.id, patch: { status: 'saved' } });
         } else {
           const result = await downloader.download({ ...options, transcode: task.transcode });
           if (
@@ -361,7 +307,7 @@ export function useDownloadManager(maxConcurrent = 3) {
           dispatch({
             type: 'update',
             id: task.id,
-            patch: { blobURL: result.blobURL, percentage: 100, status: 'completed' },
+            patch: { blobURL: result.blobURL, status: 'completed' },
           });
         }
         toast.success(
@@ -549,9 +495,9 @@ export function useDownloadManager(maxConcurrent = 3) {
   }, []);
 
   const enqueue = useCallback(
-    (task: Omit<DownloadTask, 'id' | 'percentage' | 'status' | 'blobURL'>): string => {
+    (task: Omit<DownloadTask, 'id' | 'progress' | 'status' | 'blobURL'>): string => {
       const id = globalThis.crypto.randomUUID();
-      dispatch({ type: 'add', task: { ...task, id, percentage: 0, status: 'queued' } });
+      dispatch({ type: 'add', task: { ...task, id, status: 'queued' } });
       return id;
     },
     [],
@@ -559,7 +505,7 @@ export function useDownloadManager(maxConcurrent = 3) {
 
   const enqueueToFile = useCallback(
     async (
-      task: Omit<DownloadTask, 'id' | 'percentage' | 'status' | 'blobURL' | 'outputMode'>,
+      task: Omit<DownloadTask, 'id' | 'progress' | 'status' | 'blobURL' | 'outputMode'>,
     ): Promise<boolean> => {
       const split = (task.multiTrack?.timeline ?? task.timeline)?.changePolicy === 'split';
       const picker = split ? getDirectoryPicker() : getSaveFilePicker();
@@ -590,7 +536,6 @@ export function useDownloadManager(maxConcurrent = 3) {
             id,
             title: split ? task.title : handle.name,
             outputMode: 'file',
-            percentage: 0,
             status: 'queued',
           },
         });
@@ -609,8 +554,8 @@ export function useDownloadManager(maxConcurrent = 3) {
     else {
       fileHandles.current.delete(id);
       directories.current.delete(id);
-      dispatch({ type: 'update', id, patch: { status: 'cancelled' } });
     }
+    dispatch({ type: 'update', id, patch: { status: 'cancelled' } });
   }, []);
 
   const remove = useCallback((id: string) => {

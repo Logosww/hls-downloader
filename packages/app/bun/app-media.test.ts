@@ -145,3 +145,50 @@ it('exports subtitles and chapters from the completed timeline report without ch
   expect(invalid.status).toBe(422);
   expect(manager.get(id)?.status).toBe('completed');
 }, 20000);
+
+it('inspects selected inputs without queuing a download or exposing request credentials', async () => {
+  const app = createApp(manager);
+  const before = manager.size;
+  const post = (options: Record<string, unknown> = {}) =>
+    app.handle(
+      new Request('http://test/inspect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          url: `http://127.0.0.1:${server.port}/master.m3u8?token=secret`,
+          headers: { Authorization: 'Bearer fixture' },
+          audio: { language: 'en' },
+          ...options,
+        }),
+      }),
+    );
+  const manifest = await (await post()).json();
+  expect(manifest.successful).toBe(true);
+  expect(manifest.data.probe).toBeUndefined();
+  expect(manifest.data.transport.requestCount).toBe(3);
+  expect(manifest.data.inputs.map((i: { inputId: string }) => i.inputId)).toEqual([
+    'primary',
+    'audio',
+  ]);
+  const partial = await (
+    await post({ probe: 'minimal', probeLimits: { maxResourceReads: 1 } })
+  ).json();
+  expect(partial.data.probe.status).toBe('partial');
+  expect(partial.data.probe.inputs[1].stopReason).toBe('read_limit');
+  expect(partial.data.plan.capability).toBeNull();
+  const full = await (await post({ probe: 'minimal', output: 'writable' })).json();
+  expect(full.data.probe.status).toBe('complete');
+  expect(full.data.plan.capability.supported).toBe(true);
+  expect(JSON.stringify(full)).not.toMatch(/Bearer|secret|127\.0\.0\.1/);
+  const limited = await post({ probe: 'minimal', maxRequests: 3 });
+  expect(limited.status).toBe(422);
+  expect(await limited.json()).toMatchObject({
+    successful: false,
+    errorCode: 'RESOURCE_LIMIT_EXCEEDED',
+    reason: 'maxRequests',
+  });
+  const invalid = await post({ probeLimits: { maxResourceReads: 0 } });
+  expect(invalid.status).toBe(422);
+  expect(await invalid.text()).not.toMatch(/Bearer|secret/);
+  expect(manager.size).toBe(before);
+});

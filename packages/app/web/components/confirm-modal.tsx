@@ -10,9 +10,11 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { MultiTrackFields } from './multitrack-fields';
 import { multiTrackAdvancedSchema } from '@/lib/multitrack-options';
+import { MediaProbe, type InspectSelection } from './media-probe';
 import { MediaSelectionFields } from './media-selection-fields';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
+import type { HlsMetadata } from '@/hooks/use-hls-metadata';
 import { toast } from 'sonner';
 import { useForm, useWatch } from 'react-hook-form';
 import { z } from 'zod';
@@ -25,7 +27,6 @@ import { Loader2Icon } from 'lucide-react';
 import { SaveModeFields } from './save-mode-fields';
 
 import type { HlsDownloaderBrowserTranscodeOptions } from '@hls-downloader/adapters/browser';
-import type { Playlist, Rendition } from '@hls-downloader/shared';
 
 export const confirmFormSchema = z
   .object({
@@ -138,15 +139,12 @@ export function buildBrowserTranscodeOptions(
 
 export interface IConfirmModalProps {
   open?: boolean;
-  metadata?: {
-    filename: string;
-    previewSrc: string;
-    playlist: Playlist[];
-    renditions?: Rendition[];
-  };
+  metadata?: HlsMetadata;
   onOpenChange?: (open: boolean) => void;
   canWriteToFile?: boolean;
   canWriteToDirectory?: boolean;
+  onInspect: InspectSelection;
+  onLoadPoster: (signal: AbortSignal) => Promise<void>;
   onConfirm?: (form: ConfirmFormValues) => Promise<boolean>;
   onStreamPreview?: (form: ConfirmFormValues) => void;
 }
@@ -162,13 +160,14 @@ export const ConfirmModal = ({
   metadata,
   onOpenChange,
   onConfirm,
+  onInspect,
+  onLoadPoster,
   onStreamPreview,
   canWriteToFile = false,
   canWriteToDirectory = false,
 }: IConfirmModalProps) => {
   const { filename, previewSrc, playlist } = metadata || {};
   const [isDownloading, setIsDownloading] = useState(false);
-  const isLoading = Boolean(open && !metadata);
   const form = useForm<ConfirmFormValues>({
     resolver: zodResolver(confirmFormSchema),
     values: {
@@ -196,6 +195,18 @@ export const ConfirmModal = ({
       memoryLimitMiB: '512',
     },
   });
+
+  const loadPoster = useEffectEvent(onLoadPoster);
+  const needsPoster = open && !!metadata && previewSrc === undefined;
+  useEffect(() => {
+    if (!needsPoster) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => void loadPoster(controller.signal), 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [needsPoster]);
 
   const trackMode = useWatch({ control: form.control, name: 'trackMode' });
   const outputMode = useWatch({ control: form.control, name: 'outputMode' });
@@ -260,9 +271,10 @@ export const ConfirmModal = ({
                 form={form}
                 previewSrc={previewSrc}
                 playlist={playlist}
-                isLoading={isLoading}
+                isLoading={!!needsPoster}
               />
               <MultiTrackFields form={form} playlist={playlist} renditions={metadata?.renditions} />
+              {open && metadata && <MediaProbe form={form} inspect={onInspect} />}
               <TimelineSettings
                 form={form}
                 playlist={playlist}

@@ -44,7 +44,7 @@ export default function HomePage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [headersModalOpen, setHeadersModalOpen] = useState(false);
   const [headers, setHeaders] = useState<Record<string, string>>({});
-  const { metadata, resolveMetadata } = useHlsMetadata();
+  const { metadata, resolveMetadata, loadPoster, downloader } = useHlsMetadata();
   const downloads = useDownloadManager(3);
   const {
     preview: streamPreview,
@@ -90,16 +90,43 @@ export default function HomePage() {
     };
   };
 
+  const getTracks = (values: ConfirmFormValues) =>
+    buildMultiTrackConfig(
+      values,
+      metadata?.playlist.find((item) => item.name === values.quality),
+      metadata?.renditions,
+    );
+
+  const onInspect = async (
+    values: ConfirmFormValues,
+    signal: AbortSignal,
+    allowKeyResolution: boolean,
+  ) => {
+    const selection = getSelection(values);
+    if (!selection) throw new Error('Missing selection');
+    const multi = getTracks(values);
+    const writable =
+      values.outputMode === 'file' ||
+      (multi ? multi.timeline?.changePolicy === 'split' : values.timelineMode === 'timeline');
+    return downloader.inspect({
+      ...selection.source,
+      headers: requestHeaders,
+      signal,
+      probe: 'minimal',
+      allowKeyResolution,
+      output: writable ? 'writable' : 'blob',
+      maxBytes: writable ? undefined : multi?.maxBytes,
+      embeddedAudio: multi?.embeddedAudio,
+      audioTracks: multi?.audioTracks,
+    });
+  };
+
   const onConfirmDownload = async (values: ConfirmFormValues) => {
     const selection = getSelection(values);
     if (!selection) return false;
     let multiTrack;
     try {
-      multiTrack = buildMultiTrackConfig(
-        values,
-        metadata?.playlist.find((item) => item.name === values.quality),
-        metadata?.renditions,
-      );
+      multiTrack = getTracks(values);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '多轨设置无效');
       return false;
@@ -205,9 +232,12 @@ export default function HomePage() {
         </form>
       </Form>
       <ConfirmModal
+        key={metadata?.sourceUrl}
         open={modalOpen}
         onOpenChange={setModalOpen}
         metadata={metadata}
+        onInspect={onInspect}
+        onLoadPoster={(signal) => loadPoster(signal, requestHeaders)}
         onConfirm={onConfirmDownload}
         canWriteToFile={downloads.canWriteToFile}
         canWriteToDirectory={downloads.canWriteToDirectory}

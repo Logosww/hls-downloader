@@ -1,14 +1,17 @@
 import { timelineOptions, presentationRange, trackSelection } from './timeline-schema';
 import { Elysia, t } from 'elysia';
-import { getDownloadOutputFilename, getTranscodeMimeType } from '@hls-downloader/shared';
+import {
+  HlsDownloaderError,
+  getDownloadOutputFilename,
+  getTranscodeMimeType,
+} from '@hls-downloader/shared';
 import { TaskManager, type TaskEvent } from './task-manager';
 
-const audioSelection = t.Optional(
-  t.Union([
-    t.Object({ groupId: t.String(), name: t.String() }),
-    t.Object({ language: t.String() }),
-  ]),
-);
+const audioSelector = t.Union([
+  t.Object({ groupId: t.String(), name: t.String() }),
+  t.Object({ language: t.String() }),
+]);
+const audioSelection = t.Optional(audioSelector);
 const variantSelection = t.Optional(
   t.Object({
     maxResolution: t.Optional(t.Object({ width: t.Number(), height: t.Number() })),
@@ -17,6 +20,57 @@ const variantSelection = t.Optional(
     preferredAudio: t.Optional(t.String()),
     includeAudioOnly: t.Optional(t.Boolean()),
   }),
+);
+
+// HTTP clients can lower the SDK budgets without raising the service's upper bounds.
+const budget = (maximum: number) => t.Optional(t.Integer({ minimum: 1, maximum }));
+const inspection = t.Object(
+  {
+    url: t.String({ minLength: 1 }),
+    headers: t.Optional(t.Record(t.String(), t.String())),
+    variant: variantSelection,
+    audio: audioSelection,
+    audioTracks: t.Optional(
+      t.Array(
+        t.Object({
+          id: t.String({ pattern: '^[A-Za-z0-9_.:-]{1,128}$' }),
+          selector: audioSelector,
+        }),
+        { maxItems: 31 },
+      ),
+    ),
+    embeddedAudio: t.Optional(t.Union([t.Literal('keep'), t.Literal('exclude')])),
+    output: t.Optional(
+      t.Union([t.Literal('file-mp4'), t.Literal('file-fmp4'), t.Literal('writable')]),
+    ),
+    playbackTarget: t.Optional(
+      t.Union([
+        t.Literal('container'),
+        t.Literal('direct-browser'),
+        t.Literal('avfoundation'),
+        t.Literal('vlc'),
+        t.Literal('iina'),
+        t.Literal('ffmpeg'),
+      ]),
+    ),
+    resume: t.Optional(t.Boolean()),
+    probe: t.Optional(t.Literal('minimal')),
+    allowKeyResolution: t.Optional(t.Boolean()),
+    maxRequests: budget(32),
+    maxReceivedBytes: budget(64 * 1024 * 1024),
+    timeoutMs: budget(30000),
+    probeLimits: t.Optional(
+      t.Object({
+        maxResourceReads: budget(8),
+        maxTotalBytes: budget(32 * 1024 * 1024),
+        maxDescriptorsPerInput: budget(32),
+        maxSegmentsPerInput: budget(2),
+        maxSamples: budget(65536),
+        maxSampleBytes: budget(64 * 1024 * 1024),
+      }),
+    ),
+  },
+  { additionalProperties: false },
 );
 
 const ok = <T>(data: T, msg = '') => ({ successful: true, data, msg });
@@ -71,6 +125,33 @@ function createSseResponse(manager: TaskManager, taskId: string, lastEventId?: s
 
 export function createApp(manager: TaskManager) {
   return new Elysia()
+    .post(
+      '/inspect',
+      async ({ body, request, status }) => {
+        try {
+          return ok(await manager.inspect({ ...body, signal: request.signal }));
+        } catch (error) {
+          if (!(error instanceof HlsDownloaderError)) return status(500, fail('Inspection failed'));
+          const { code, reason, phase, probeFailure } = error;
+          const httpStatus = code === 'ABORTED' ? 499 : reason === 'timeoutMs' ? 408 : 422;
+          return status(httpStatus, {
+            ...fail('Inspection failed'),
+            errorCode: code,
+            reason,
+            phase,
+            probeFailure,
+          });
+        }
+      },
+      {
+        body: inspection,
+        // Default validation diagnostics can include the submitted URL and credentials.
+        error: ({ code, status }) => {
+          if (code === 'VALIDATION' || code === 'PARSE')
+            return status(422, fail('Invalid inspection options'));
+        },
+      },
+    )
     .post(
       '/poster',
       async ({ body, status }) => {

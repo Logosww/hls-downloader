@@ -459,6 +459,13 @@ describe('Bun timeline lifecycle', () => {
         endReason: 'Eof',
         inputs: [],
         bytesWritten: '20',
+        downloads: {
+          inFlight: 0,
+          ready: 0,
+          reservedBytes: '0',
+          bufferedBytes: '0',
+          peakBufferedBytes: '0',
+        },
         duration: { ticks: '2', timescale: 1 },
         requestedRange: null,
         actualRange: null,

@@ -61,6 +61,16 @@ const post = (path: string, body: unknown) =>
     }),
   );
 
+it('requests a media key only after explicit inspection authorization', async () => {
+  const options = { url: server.origin + '/cases/4/master.m3u8', probe: 'minimal' };
+  const locked = await (await post('/inspect', options)).json();
+  expect(locked.data.probe.inputs[0].stopReason).toBe('key_required');
+  expect(server.requests.filter((r) => r.path.endsWith('/key'))).toHaveLength(0);
+  const allowed = await (await post('/inspect', { ...options, allowKeyResolution: true })).json();
+  expect(allowed.data.probe.status).toBe('complete');
+  expect(server.requests.filter((r) => r.path.endsWith('/key'))).toHaveLength(1);
+});
+
 it.each(cases)(
   'downloads real timeline media with report and independent files: $name',
   async (c) => {

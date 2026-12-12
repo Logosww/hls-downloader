@@ -1,5 +1,7 @@
 import type {
   AudioSelection,
+  HlsInspection,
+  HlsInspectOptions,
   VariantSelectOptions,
   HlsDownloaderSubtitleOptions,
   HlsDownloaderSubtitleResult,
@@ -72,6 +74,7 @@ export type CreateTaskInput = {
 };
 
 export type DownloaderLike = {
+  inspect?(options: HlsInspectOptions): Promise<HlsInspection>;
   init(): Promise<void>;
   getPosterUrl(options: {
     url: string;
@@ -274,6 +277,11 @@ export class TaskManager {
     if (!task || task.status !== 'completed' || !task.timelineMap)
       throw new Error('A completed timeline download is required');
     return task;
+  }
+
+  async inspect(options: HlsInspectOptions): Promise<HlsInspection> {
+    if (!this.#downloader.inspect) throw new Error('Inspection unavailable');
+    return this.#downloader.inspect(options);
   }
 
   async poster(url: string, headers?: Record<string, string>): Promise<string | undefined> {

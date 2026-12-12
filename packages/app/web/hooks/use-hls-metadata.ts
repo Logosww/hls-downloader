@@ -8,7 +8,8 @@ import type { Playlist, Rendition } from '@hls-downloader/shared';
 export type HlsMetadata = {
   sourceUrl: string;
   filename: string;
-  previewSrc: string;
+  /** Undefined while loading, empty if a cover was unavailable. */
+  previewSrc?: string;
   playlist: Playlist[];
   renditions?: Rendition[];
 };
@@ -59,29 +60,11 @@ export function useHlsMetadata() {
         setMetadata({
           sourceUrl: url,
           filename: '',
-          previewSrc: '',
           playlist,
           renditions: result.type === 'playlist' ? result.renditions : undefined,
         });
 
-        try {
-          const previewSrc = await downloader.getPosterUrl({
-            url: playlist[0]!.uri,
-            headers,
-            signal,
-          });
-          if (isCancelled()) {
-            revokeBlobUrl(previewSrc);
-            return null;
-          }
-          if (previewSrc) {
-            if (previewSrc.startsWith('blob:')) previewUrls.current.add(previewSrc);
-            setMetadata((current) => (current ? { ...current, previewSrc } : current));
-          }
-        } catch {
-          // Poster extraction is optional and must not block a valid download.
-        }
-        return isCancelled() ? null : true;
+        return true;
       };
       return resolve().finally(() => {
         // An older operation must never clear the newer operation's controller.
@@ -91,5 +74,20 @@ export function useHlsMetadata() {
     [downloader],
   );
 
-  return { metadata, resolveMetadata };
+  // Only the initial video rendition is needed, even when audio is external.
+  const loadPoster = async (signal: AbortSignal, headers?: Record<string, string>) => {
+    if (!metadata) return;
+    const url = await downloader
+      .getPosterUrl({ url: metadata.playlist[0]!.uri, headers, signal })
+      .catch(() => undefined);
+    if (signal.aborted) {
+      revokeBlobUrl(url);
+      return;
+    }
+    if (url?.startsWith('blob:')) previewUrls.current.add(url);
+    setMetadata((current) =>
+      current === metadata ? { ...current, previewSrc: url ?? '' } : current,
+    );
+  };
+  return { metadata, resolveMetadata, loadPoster, downloader };
 }

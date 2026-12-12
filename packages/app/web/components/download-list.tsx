@@ -1,9 +1,10 @@
+import { downloadPercent, formatBytes } from '@/lib/media-stats';
 import { MultiTrackSummary } from './multitrack-summary';
 import { formatMediaTime } from '@/lib/timeline-options';
 import { Fragment } from 'react';
 import { Popover, PopoverTrigger } from '@/components/ui/popover';
 import { Button } from '@/components/ui/button';
-import { CheckCircle, DownloadCloudIcon, Trash2Icon, XIcon } from 'lucide-react';
+import { FilmIcon, CheckCircle, DownloadCloudIcon, Trash2Icon, XIcon } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { ProgressBar, ProgressBarTrack } from '@/components/ui/progress-bar';
@@ -34,7 +35,6 @@ interface IDownloadListProps {
 const statusLabels: Record<DownloadTask['status'], string> = {
   queued: '排队中',
   downloading: '下载中',
-  saving: '正在完成保存',
   completed: '待保存',
   failed: '失败',
   saved: '已保存',
@@ -44,32 +44,55 @@ const statusLabels: Record<DownloadTask['status'], string> = {
 const DownloadProgress = ({
   item,
   onCancel,
-}: Pick<IDownloadListItemProps, 'item' | 'onCancel'>) => (
-  <div className="w-full sm:w-44 shrink-0 flex items-center gap-2">
-    <ProgressBar
-      aria-label={`${item.title} 下载进度`}
-      className="min-w-0 flex-1"
-      value={item.percentage}
-      isIndeterminate={!!item.multiTrack}
-    >
-      <ProgressBarTrack className="min-w-0" />
-    </ProgressBar>
-    <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-      {item.multiTrack
-        ? `${(Number(item.multiTrackBytes ?? '0') / 1048576).toFixed(1)} MiB`
-        : `${Math.floor(item.percentage)}%`}
-    </span>
-    <Button
-      size="sq-sm"
-      intent="danger"
-      type="button"
-      aria-label={`取消 ${item.title}`}
-      onPress={() => onCancel?.(item.id)}
-    >
-      <XIcon data-icon="icon" />
-    </Button>
-  </div>
-);
+}: Pick<IDownloadListItemProps, 'item' | 'onCancel'>) => {
+  const percentage = downloadPercent(item.progress);
+  return (
+    <div className="w-full sm:w-44 shrink-0 flex items-center gap-2">
+      <ProgressBar
+        aria-label={`${item.title} 下载进度`}
+        className="min-w-0 flex-1"
+        value={percentage}
+        isIndeterminate={percentage === undefined}
+      >
+        <ProgressBarTrack className="min-w-0" />
+      </ProgressBar>
+      {percentage !== undefined && (
+        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{percentage}%</span>
+      )}
+      <Button
+        size="sq-sm"
+        intent="danger"
+        type="button"
+        aria-label={`取消 ${item.title}`}
+        onPress={() => onCancel?.(item.id)}
+      >
+        <XIcon data-icon="icon" />
+      </Button>
+    </div>
+  );
+};
+
+function TransferStats({ item }: { item: DownloadTask }) {
+  const p = item.progress;
+  if (!p) return null;
+  const active = item.status === 'downloading' && p.phase === 'downloading';
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+      <span>
+        已下载{' '}
+        <strong className="font-medium text-foreground">{formatBytes(p.downloadedBytes)}</strong>
+        {p.estimatedTotalBytes && p.estimatedTotalBytes !== '0'
+          ? ' / ' + formatBytes(p.estimatedTotalBytes)
+          : active
+            ? ' / 总大小未知'
+            : ''}
+      </span>
+      {active && p.speed !== undefined && (
+        <span className="font-medium text-primary">{formatBytes(p.speed)}/s</span>
+      )}
+    </div>
+  );
+}
 
 const DownloadActions = ({
   item,
@@ -141,9 +164,21 @@ const DownloadOutputRow = ({
 };
 
 function taskStatusText(item: DownloadTask): string {
-  if (item.timeline && item.status === 'downloading' && item.percentage <= 1)
-    return '扫描并验证时间轴';
-  if (item.outputMode === 'file' && item.status === 'downloading') return '下载并写入中';
+  if (item.status === 'downloading') {
+    switch (item.progress?.phase) {
+      case 'preparing':
+        return item.timeline ? '扫描并验证时间轴' : '正在准备';
+      case 'draining':
+        return '正在处理剩余分片';
+      case 'finalizing':
+        return item.outputMode === 'file' ? '正在完成保存' : '正在封装';
+      case 'transcoding':
+        return '转码中';
+      case 'paused':
+        return '已暂停';
+    }
+    if (item.outputMode === 'file') return '下载并写入中';
+  }
   return statusLabels[item.status];
 }
 
@@ -154,8 +189,7 @@ const DownloadListItem = ({
   onCancel,
   onRemove,
 }: IDownloadListItemProps) => {
-  const isPending =
-    item.status === 'queued' || item.status === 'downloading' || item.status === 'saving';
+  const isPending = item.status === 'queued' || item.status === 'downloading';
   return (
     <div className="flex w-full min-w-0 flex-col gap-3">
       <div className="flex w-full min-w-0 flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -167,7 +201,9 @@ const DownloadListItem = ({
               alt="poster"
             />
           ) : (
-            <div className="rounded-md h-12 w-20 shrink-0 bg-muted" />
+            <div className="grid place-items-center rounded-md h-12 w-20 shrink-0 bg-muted">
+              <FilmIcon aria-hidden="true" className="size-5 text-muted-foreground" />
+            </div>
           )}
           <div className="min-w-0">
             <div className="truncate text-sm">{item.title}</div>
@@ -189,6 +225,7 @@ const DownloadListItem = ({
           <DownloadActions item={item} onSave={onSave} onRemove={onRemove} />
         )}
       </div>
+      <TransferStats item={item} />
       {item.multiTrackReport && (
         <MultiTrackSummary
           report={item.multiTrackReport}

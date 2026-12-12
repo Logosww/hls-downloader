@@ -1,3 +1,4 @@
+import { ImageOffIcon } from 'lucide-react';
 import type { UseFormReturn } from 'react-hook-form';
 import type { Playlist } from '@hls-downloader/shared';
 import type { ConfirmFormValues } from './confirm-modal';
@@ -28,17 +29,17 @@ export function MediaSelectionFields({
     <>
       {' '}
       <FieldGroup className="grid items-start gap-4 sm:grid-cols-2">
-        <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-muted">
+        <div className="relative grid place-items-center aspect-video w-full overflow-hidden rounded-xl bg-muted">
           {isLoading ? (
             <Skeleton className="absolute inset-0 size-full" />
+          ) : previewSrc ? (
+            <img
+              className="absolute inset-0 size-full object-contain"
+              src={previewSrc}
+              alt="视频封面"
+            />
           ) : (
-            previewSrc && (
-              <img
-                className="absolute inset-0 size-full object-contain"
-                src={previewSrc}
-                alt="视频封面"
-              />
-            )
+            <ImageOffIcon className="size-5 text-muted-foreground" aria-label="暂无封面" />
           )}
         </div>
         <FieldGroup className="min-w-0">
