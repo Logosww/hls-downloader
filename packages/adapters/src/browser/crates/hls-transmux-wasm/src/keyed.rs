@@ -2,7 +2,7 @@ use super::*;
 use hls_engine::crypto::key::KeyFuture;
 
 #[path = "../../../../rust/keyed.rs"]
-mod wire;
+pub(crate) mod wire;
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
@@ -120,6 +120,8 @@ impl BrowserRecording {
         resolve: Function,
         abort: Function,
         control: Function,
+        store: Option<Function>,
+        archive: Option<Vec<u8>>,
     ) -> std::result::Result<BrowserRecording, JsValue> {
         let read = CallbackRegistration::new(read);
         let write = CallbackRegistration::new(write);
@@ -136,7 +138,7 @@ impl BrowserRecording {
             control: control.0,
             write: write.0,
         });
-        let bridge = wire::continuous::Bridge::new(&request, host, output)
+        let bridge = wire::continuous::Bridge::new(&request, host, output, store, archive)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self {
             bridge: std::rc::Rc::new(bridge),

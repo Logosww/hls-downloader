@@ -1,3 +1,4 @@
+import { withStorage, removeStoredDownload, inspectStorage } from './storage';
 import { inspect } from '../inspect';
 import { credentialHeaders, originSet } from '../credential-origins';
 import { finiteEngine } from '../engine';
@@ -533,6 +534,7 @@ const browserAdapter: HlsDownloaderBrowserAdapter = createAdapter({
       },
       () => mergeFetchOptions(globals, options).browserRequest,
       probe_browser,
+      inspectStorage,
     );
   },
   async queryCapability(query) {
@@ -554,6 +556,7 @@ const browserAdapter: HlsDownloaderBrowserAdapter = createAdapter({
     persistentOutput: false,
     writableOutput: true,
     resumableDownload: false,
+    browserRecovery: true,
     alternateAudio: true,
     subtitleExport: true,
   },
@@ -588,6 +591,18 @@ const browserAdapter: HlsDownloaderBrowserAdapter = createAdapter({
   download: scopedOperation(download),
   downloadToStream: scopedOperation(downloadToStream),
   downloadToWritable,
+  removeStoredDownload,
+  async downloadToStorage(options) {
+    const globals = getAdapterGlobalOptionsFromInternal<BrowserGlobalOptions>(this, options);
+    const request = {
+      ...options,
+      ...mergeFetchOptions(globals, options),
+      signal: options.signal ?? globals?.download?.signal,
+    };
+    return withStorage(request, (portable) =>
+      finiteEngine(this, request, { type: 'store-fmp4' }, makeBrowserBridge(portable)),
+    );
+  },
   downloadSubtitles,
   downloadSubtitleOutputs,
   downloadOutputs,
@@ -599,30 +614,37 @@ export const BrowserAdapter: HlsDownloaderBrowserAdapter = browserAdapter;
 
 export default BrowserAdapter;
 
-const browserRecordingBridge: RecordingBridgeFactory = async (
-  request,
-  read,
-  write,
-  resolve,
-  abort,
-  control,
-) => {
-  await ensureRecordingWasm();
-  if (typeof BrowserRecording !== 'function')
-    throw new HlsDownloaderError(
-      HlsDownloaderErrorCode.BRIDGE_VERSION_MISMATCH,
-      'Incompatible recording bridge',
-    );
-  let bridge: BrowserRecording;
-  try {
-    bridge = new BrowserRecording(request, read, write, resolve, abort, control);
-  } catch (e) {
-    if (typeof e === 'string') checkRecording(e);
-    throw e;
-  }
-  return {
-    command: (value) => bridge.command(value),
-    run: () => bridge.run(),
-    dispose: () => bridge.free(),
+function makeBrowserBridge(portable?: RecordingBridgeFactory['portable']): RecordingBridgeFactory {
+  const factory: RecordingBridgeFactory = async (request, read, write, resolve, abort, control) => {
+    await ensureRecordingWasm();
+    if (typeof BrowserRecording !== 'function')
+      throw new HlsDownloaderError(
+        HlsDownloaderErrorCode.BRIDGE_VERSION_MISMATCH,
+        'Incompatible recording bridge',
+      );
+    let bridge: BrowserRecording;
+    try {
+      bridge = new BrowserRecording(
+        request,
+        read,
+        write,
+        resolve,
+        abort,
+        control,
+        portable?.store,
+        portable?.archive,
+      );
+    } catch (e) {
+      if (typeof e === 'string') checkRecording(e);
+      throw e;
+    }
+    return {
+      command: (value) => bridge.command(value),
+      run: () => bridge.run(),
+      dispose: () => bridge.free(),
+    };
   };
-};
+  factory.portable = portable;
+  return factory;
+}
+const browserRecordingBridge = makeBrowserBridge();

@@ -20,31 +20,58 @@ export function retryDelayMs(attempt: number, random: number = Math.random()): n
   return Math.round(base * (0.9 + random * 0.2));
 }
 
-export async function waitForRetry(
+/** Ignore malformed dates (Date.parse also accepts strings such as "1.5"). */
+export function retryAfterMs(header: string | null, now: number = Date.now()): number {
+  const value = header?.trim();
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) {
+    const ms = Number(value) * 1000;
+    return Number.isSafeInteger(ms) ? ms : 0;
+  }
+  // HTTP-date also accepts obsolete RFC 850 and asctime formats. asctime implies GMT.
+  const asctime = /^[a-z]{3} [a-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/i.test(value);
+  if (
+    !asctime &&
+    !/^[a-z]{3,9}, (?:\d{2} [a-z]{3} \d{4}|\d{2}-[a-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/i.test(
+      value,
+    )
+  )
+    return 0;
+  const date = Date.parse(asctime ? value + ' GMT' : value);
+  return Number.isFinite(date) ? Math.max(0, date - now) : 0;
+}
+
+/** Slice long waits so neither Node nor the browser wraps a timer into a busy retry. */
+export async function waitForDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw abortError();
+  while (ms > 0) {
+    const delay = Math.min(Math.ceil(ms), 0x7fffffff);
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, delay);
+      const onAbort = () => {
+        clearTimeout(timeout);
+        reject(abortError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    if (signal?.aborted) throw abortError();
+    ms -= delay;
+  }
+}
+
+export function waitForRetry(
   attempt: number,
   signal?: AbortSignal,
   random?: () => number,
+  retryAfter?: string | null,
 ): Promise<void> {
-  if (signal?.aborted) throw abortError();
-  await new Promise<void>((resolve, reject) => {
-    const cleanup = () => signal?.removeEventListener('abort', onAbort);
-    const timeout = setTimeout(
-      () => {
-        cleanup();
-        resolve();
-      },
-      retryDelayMs(attempt, random?.()),
-    );
-    const onAbort = () => {
-      clearTimeout(timeout);
-      cleanup();
-      reject(abortError());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    void Promise.resolve().then(() => {
-      if (signal?.aborted) onAbort();
-    });
-  });
+  return waitForDelay(
+    Math.max(retryDelayMs(attempt, random?.()), retryAfterMs(retryAfter ?? null)),
+    signal,
+  );
 }
 
 type FetchWithRetryOptions = {
@@ -70,11 +97,14 @@ export async function fetchWithRetry({
 }: FetchWithRetryOptions): Promise<Response> {
   const attempts = normalizeMaxAttempts(maxAttempts);
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    let retryAfter: string | null = null;
     try {
       const response = await requestMedia(url, init ?? {}, browserRequest);
       if (response.ok) return response;
 
       const retryable = isRetryableStatus(response.status);
+      retryAfter = response.headers.get('retry-after');
+      void response.body?.cancel().catch(() => {});
       if (!retryable || attempt === attempts) {
         throw new HlsDownloaderError(errorCode, `Request failed (${response.status})`, {
           url: response.url || url,
@@ -99,7 +129,7 @@ export async function fetchWithRetry({
         });
       }
     }
-    await waitForRetry(attempt, init?.signal ?? undefined, random);
+    await waitForRetry(attempt, init?.signal ?? undefined, random, retryAfter);
   }
   throw new HlsDownloaderError(errorCode, 'Request failed', { url, adapter });
 }

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   writeFileSync,
   existsSync,
@@ -15,9 +14,15 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { HlsDownloader } from '../packages/core/src/index';
 import { NodeAdapter } from '../packages/adapters/src/node/index';
-import { HlsDownloaderEvent } from '../packages/shared/src/index';
+import { canonicalMp4 } from './fixtures/mp4';
 import { timelineCases, timelineRoutes } from './fixtures/timeline';
-import { sendBytes, sendRange, sendText, startFixtureServer } from './fixtures/http-server';
+import {
+  sendBytes,
+  sendRange,
+  sendText,
+  startFixtureServer,
+  type FixtureHandler,
+} from './fixtures/http-server';
 
 const directories: string[] = [];
 const outputs: string[] = [];
@@ -91,14 +96,14 @@ async function fixture(kind: 'ts' | 'fmp4' | 'byterange' = 'ts') {
     '/media.m3u8': (_, res) => sendText(res, manifest),
     '/segment-00.ts': (_, res) => sendBytes(res, media('ts/segment-00.ts')),
     '/segment-01.ts': (_, res) =>
-      fail ? res.writeHead(503).end() : sendBytes(res, media('ts/segment-01.ts')),
+      fail ? void res.writeHead(503).end() : sendBytes(res, media('ts/segment-01.ts')),
     '/init.mp4': (_, res) => sendBytes(res, media('fmp4/init.mp4')),
     '/segment-00.m4s': (_, res) => sendBytes(res, media('fmp4/segment-00.m4s')),
     '/segment-01.m4s': (_, res) =>
-      fail ? res.writeHead(503).end() : sendBytes(res, media('fmp4/segment-01.m4s')),
+      fail ? void res.writeHead(503).end() : sendBytes(res, media('fmp4/segment-01.m4s')),
     '/media.ts': (req, res) =>
       fail && req.headers.range !== 'bytes=0-31771'
-        ? res.writeHead(503).end()
+        ? void res.writeHead(503).end()
         : sendRange(req, res, media('byterange/media.ts')),
   });
   servers.push(server);
@@ -296,7 +301,7 @@ it('recovers a committed task after SIGKILL releases the directory lock', async 
   let blocked = true;
   const server = await startFixtureServer({
     '/media.m3u8': (_, res) => sendText(res, media.playlist),
-    ...(Object.fromEntries(
+    ...Object.fromEntries<FixtureHandler>(
       media.segments.map((data, i) => [
         '/' + i + '.ts',
         async (_, res) => {
@@ -307,7 +312,7 @@ it('recovers a committed task after SIGKILL releases the directory lock', async 
           sendBytes(res, data);
         },
       ]),
-    ) as any),
+    ),
   });
   servers.push(server);
   const options = { ...job(), url: server.origin + '/media.m3u8' };
@@ -355,12 +360,12 @@ it('requires a stable encrypted recovery version and preserves a committed prefi
         res,
         source.playlist.replace('#EXTM3U', '#EXTM3U\n#EXT-X-KEY:METHOD=AES-256-GCM,URI="key"'),
       ),
-    ...(Object.fromEntries(
+    ...Object.fromEntries<FixtureHandler>(
       encrypted.map((data, i) => [
         '/' + i + '.ts',
-        (_, res) => (i === 3 && fail ? res.writeHead(503).end() : sendBytes(res, data)),
+        (_, res) => (i === 3 && fail ? void res.writeHead(503).end() : sendBytes(res, data)),
       ]),
-    ) as any),
+    ),
   });
   servers.push(server);
   const options = {
@@ -408,12 +413,12 @@ it('requires subtitle replay receipts before modifying a recovered output', asyn
         res,
         'WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:126000\n\none\n00:00.100 --> 00:00.900\nHello\n\ntwo\n00:03.100 --> 00:04.000\nLater\n',
       ),
-    ...(Object.fromEntries(
+    ...Object.fromEntries<FixtureHandler>(
       source.segments.map((data, i) => [
         '/' + i + '.ts',
-        (_, res) => (i === 3 && fail ? res.writeHead(503).end() : sendBytes(res, data)),
+        (_, res) => (i === 3 && fail ? void res.writeHead(503).end() : sendBytes(res, data)),
       ]),
-    ) as any),
+    ),
   });
   servers.push(server);
   const options = job(),
@@ -434,7 +439,8 @@ it('requires subtitle replay receipts before modifying a recovered output', asyn
   const original = JSON.stringify(checkpoint);
   expect(checkpoint.journal.some((c: any) => c.action === 'initialText')).toBe(true);
   checkpoint.journal = checkpoint.journal.filter(
-    (c: any) => !['initialCues', 'cues', 'tryCues', 'initialText', 'text', 'tryText'].includes(c.action),
+    (c: any) =>
+      !['initialCues', 'cues', 'tryCues', 'initialText', 'text', 'tryText'].includes(c.action),
   );
   const statePath = join(options.resume.directory, 'engine-state.json');
   writeFileSync(statePath, JSON.stringify(checkpoint));
@@ -497,9 +503,9 @@ it.each(['fail', 'skip', 'split'] as const)(
       (end ? '#EXT-X-ENDLIST\n' : '');
     const server = await startFixtureServer({
       '/media.m3u8': (_, res) => sendText(res, resumed ? window(3, 3, true) : window(0, 3, false)),
-      ...(Object.fromEntries(
+      ...Object.fromEntries<FixtureHandler>(
         source.segments.map((data, i) => ['/' + i + '.ts', (_, res) => sendBytes(res, data)]),
-      ) as any),
+      ),
     });
     servers.push(server);
     const options = job(),
@@ -532,3 +538,78 @@ it.each(['fail', 'skip', 'split'] as const)(
     }
   },
 );
+
+it('resumes with a fresh window and resizes after replay with a speculative tail', async () => {
+  const source = longTs();
+  let interrupt = true;
+  let control!: import('../packages/shared/src').HlsDownloadControl;
+  const seen: string[] = [];
+  const server = await startFixtureServer({
+    '/media.m3u8': (_, res) => sendText(res, source.playlist),
+    ...Object.fromEntries<FixtureHandler>(
+      source.segments.map((data, i) => [
+        '/' + i + '.ts',
+        async (_, res) => {
+          if (i === 3 && interrupt) {
+            res.writeHead(503).end();
+            return;
+          }
+          await sendBytes(res, data);
+        },
+      ]),
+    ),
+  });
+  servers.push(server);
+  const url = server.origin + '/media.m3u8';
+  const options = { ...job(), url, downloadConcurrency: 4 };
+  const path = resolve(options.filename + '.mp4');
+  const d = new HlsDownloader({ adapter: NodeAdapter });
+  await expect(d.download(options)).rejects.toMatchObject({ status: 503 });
+  expect(server.attempts.get('/4.ts')).toBe(1);
+  const partial = path + '.hls-partial';
+  const prefix = readFileSync(partial);
+  expect(prefix.length).toBeGreaterThan(1000);
+  writeFileSync(partial, Buffer.concat([prefix, Buffer.from('uncommitted')]));
+  interrupt = false;
+  const original = globalThis.fetch;
+  const revisions: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const name = new URL(String(input)).pathname;
+    if (name === '/3.ts' || name === '/5.ts') {
+      const status = await control.setDownloadWindow({
+        concurrency: name === '/3.ts' ? 1 : 4,
+        bufferBytes: 64 * 1024 * 1024,
+      });
+      revisions.push(status.revision);
+    }
+    return original(input, init);
+  };
+  try {
+    const result = await d.download({
+      ...options,
+      downloadConcurrency: 2,
+      downloadBufferBytes: 32 * 1024 * 1024,
+      onDownloadControl(c) {
+        control = c;
+      },
+      onProgress(p) {
+        if (p.engine) seen.push(p.downloadedBytes);
+      },
+    });
+    expect(revisions).toEqual(['1', '2']);
+    expect(result.report!.downloadWindow).toMatchObject({ revision: '2', concurrency: 4 });
+    expect(result.report!.inputs[0]!.committed).toBe('6');
+    expect(seen.at(-1)).toBe(String(result.report!.inputs[0]!.downloadedBytes));
+    expect(BigInt(seen.at(-1)!)).toBeLessThan(
+      BigInt(source.segments.reduce((sum, b) => sum + b.length, 0)),
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+  const baseline = await d.download({ url, filename: job().filename, downloadConcurrency: 1 });
+  expect(
+    Buffer.from(canonicalMp4(readFileSync(path))).equals(
+      canonicalMp4(readFileSync(baseline.filePath)),
+    ),
+  ).toBe(true);
+});

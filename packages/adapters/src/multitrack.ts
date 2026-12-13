@@ -1,3 +1,4 @@
+import { downloadPolicy, scheduleSession, type DownloadPolicy } from './scheduling';
 import { withAacOverlapRetry } from './aac-retry';
 import {
   createTimelineRecorder,
@@ -107,21 +108,28 @@ const emptyReport = (): HlsMultiTrackReport => ({
   historyTruncated: false,
   peaks: { queuedDescriptors: '0', queuedMetadataBytes: '0', samples: '0', sampleBytes: '0' },
 });
+// The private store is a finite adapter target, never a public recording sink.
+export type EngineOptions = Omit<HlsMultiTrackOptions, 'output'> & {
+  output: HlsMultiTrackOptions['output'] | { type: 'store-fmp4' };
+};
 type PreparationCache = { bootstrap?: PreparedInputs };
 
 export async function runMultiTrack(
-  ...args: [
-    adapter: HlsDownloaderAdapterInternal,
-    options: HlsMultiTrackOptions & HlsDownloaderBrowserOperationOptions,
-    host: HlsMultiTrackHost,
-    factory: RecordingBridgeFactory,
-    finite: boolean,
-    automaticAudio?: boolean,
-  ]
+  adapter: HlsDownloaderAdapterInternal,
+  options: EngineOptions & HlsDownloaderBrowserOperationOptions,
+  host: HlsMultiTrackHost,
+  factory: RecordingBridgeFactory,
+  finite: boolean,
+  automaticAudio = false,
 ): Promise<{ report: HlsMultiTrackReport }> {
-  const [, options, , factory, finite] = args;
   const progress = getDownloadProgress(options);
   progress?.start();
+  const globals = getAdapterGlobalOptionsFromInternal<{
+    download?: HlsDownloaderGlobalDownloadOptions;
+  }>(adapter, options)?.download;
+  const policy = downloadPolicy(options, globals);
+  if (options.maxRetry === undefined && globals?.maxRetry !== undefined)
+    options = { ...options, maxRetry: globals.maxRetry };
   validateAacOverlapRepair(options.timeline?.aacOverlapRepair);
   // A retry must never duplicate external writes or cross recovery identities.
   const eligible =
@@ -131,25 +139,23 @@ export async function runMultiTrack(
     !options.subtitleTracks?.some((t) => t.sidecar) &&
     options.timeline?.changePolicy !== 'split' &&
     options.missingSegments !== 'split';
-  if (!eligible || options.timeline?.aacOverlapRepair === false) return runMultiTrackOnce(...args);
+  const run = (bridge: RecordingBridgeFactory, cache?: PreparationCache) =>
+    runMultiTrackOnce(policy, adapter, options, host, bridge, finite, automaticAudio, cache);
+  if (!eligible || options.timeline?.aacOverlapRepair === false) return run(factory);
   const preparation: PreparationCache = {};
   return withAacOverlapRetry(
     factory,
     options.timeline?.aacOverlapRepair,
     options.signal,
-    async (retryFactory) => {
-      const attempt = [...args] as Parameters<typeof runMultiTrackOnce>;
-      attempt[3] = retryFactory;
-      attempt[6] = preparation;
-      return runMultiTrackOnce(...attempt);
-    },
+    (retryFactory) => run(retryFactory, preparation),
     progress,
   );
 }
 
 async function runMultiTrackOnce(
+  policy: DownloadPolicy,
   adapter: HlsDownloaderAdapterInternal,
-  options: HlsMultiTrackOptions & HlsDownloaderBrowserOperationOptions,
+  options: EngineOptions & HlsDownloaderBrowserOperationOptions,
   host: HlsMultiTrackHost,
   factory: RecordingBridgeFactory,
   finite: boolean,
@@ -157,7 +163,7 @@ async function runMultiTrackOnce(
   preparation?: PreparationCache,
 ): Promise<{ report: HlsMultiTrackReport }> {
   const progress = getDownloadProgress(options);
-  const opts = options as HlsMultiTrackOptions & RequestOptions;
+  const opts = options as EngineOptions & RequestOptions;
   const timelineRecorder = createTimelineRecorder(
     options.limits?.historyEntries ?? 128,
     options.timeline?.gapPolicy === 'collapse',
@@ -244,24 +250,7 @@ async function runMultiTrackOnce(
     throw new HlsDownloaderError(Code.UNSUPPORTED_OUTPUT, 'Split requires an output factory');
   if (out.type === 'blob' && (!Number.isSafeInteger(out.maxBytes) || out.maxBytes <= 0))
     throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Blob recording requires maxBytes');
-  const globalDownload = getAdapterGlobalOptionsFromInternal<{
-    download?: HlsDownloaderGlobalDownloadOptions;
-  }>(adapter, options)?.download;
-  const downloadConcurrency = options.downloadConcurrency ?? globalDownload?.concurrency ?? 4;
-  const downloadBufferBytes =
-    options.downloadBufferBytes ?? globalDownload?.downloadBufferBytes ?? 64 * 1024 * 1024;
-  if (
-    !Number.isSafeInteger(downloadConcurrency) ||
-    downloadConcurrency <= 0 ||
-    !Number.isSafeInteger(downloadBufferBytes) ||
-    downloadBufferBytes <= 0 ||
-    (downloadConcurrency > 1 &&
-      downloadBufferBytes < (options.decryption?.limits?.resourceBytes ?? 16 * 1024 * 1024))
-  )
-    throw new HlsDownloaderError(
-      Code.RESOURCE_LIMIT_EXCEEDED,
-      'Invalid engine download concurrency or buffer budget',
-    );
+  const scheduling = scheduleSession(policy);
   for (const [name, value] of Object.entries(options.limits ?? {}))
     if (name !== 'maxSkew' && (!Number.isSafeInteger(value) || (value as number) <= 0))
       throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Invalid recording limits');
@@ -612,13 +601,32 @@ async function runMultiTrackOnce(
         : undefined;
     // An AAC retry belongs to the same VOD selection. Re-fetching a master can
     // rotate CDN session URLs even when the underlying media has not changed.
-    const bootstrap: PreparedInputs =
-      restoration?.request?.bootstrap ??
-      (preparation?.bootstrap ? structuredClone(preparation.bootstrap) : await prepare());
+    const portable = factory.portable;
+    if (portable) portable.watchWrite = scheduling.watchWrite;
+    const offline = portable?.offline;
+    const bootstrap: PreparedInputs | undefined = offline
+      ? undefined
+      : (restoration?.request?.bootstrap ??
+        (preparation?.bootstrap ? structuredClone(preparation.bootstrap) : await prepare()));
     if (preparation && !preparation.bootstrap) preparation.bootstrap = structuredClone(bootstrap);
+    if (portable && bootstrap) await portable.bind(bootstrap);
     const { snapshots, subtitleSnapshots, audioSelections, subtitleSelections, vod, primary } =
-      bootstrap;
-    if (progress && finite && !opts.resume && !options.timeline?.range && !options.durationLimit) {
+      bootstrap ?? {
+        snapshots: [],
+        subtitleSnapshots: [],
+        audioSelections: offline!.audio,
+        subtitleSelections: [],
+        vod: true,
+        primary: { url: '', text: '' },
+      };
+    if (
+      progress &&
+      finite &&
+      !portable &&
+      !opts.resume &&
+      !options.timeline?.range &&
+      !options.durationLimit
+    ) {
       progress.estimatedTotalBytes = declaredMediaBytes(snapshots);
     }
     const recoverySnapshots: object[] = [];
@@ -652,8 +660,8 @@ async function runMultiTrackOnce(
       const wire = JSON.parse(request);
       const recording = {
         vod,
-        downloadConcurrency,
-        downloadBufferBytes,
+        downloadConcurrency: policy.concurrency,
+        downloadBufferBytes: policy.bufferBytes,
         outputType: out.type,
         finalizationStrategy:
           (out.type === 'file' || out.type === 'files') && out.format !== 'fmp4'
@@ -674,6 +682,7 @@ async function runMultiTrackOnce(
           // The engine admits each VOD snapshot atomically. Its recording default
           // of 128 descriptors must not become a finite playlist length limit.
           queuedDescriptors:
+            offline?.descriptors ??
             options.limits?.queuedDescriptors ??
             (finite
               ? Math.max(
@@ -688,8 +697,9 @@ async function runMultiTrackOnce(
         JSON.stringify({
           ...wire,
           timeline: undefined,
-          bridgeVersion: 3,
-          bootstrap,
+          bridgeVersion: 4,
+          bootstrap: portable ? undefined : bootstrap,
+          portableInputs: portable && snapshots.map(([id, { url, text }]) => [id, { url, text }]),
           recoverySnapshots,
           identity: {
             url: options.url,
@@ -906,6 +916,7 @@ async function runMultiTrackOnce(
         bridge = undefined;
         return JSON.stringify({ report: emptyReport(), totalSegments: 0 });
       }
+      await scheduling.start(send, options.operationId!, options.onDownloadControl);
       const running = bridge.run();
       progress?.attach(async () => checkRecording(await bridge!.command('{"action":"metrics"}')));
       void running.catch(() => {});
@@ -915,7 +926,7 @@ async function runMultiTrackOnce(
           await Promise.race([replayComplete, running]);
         if (options.signal?.aborted || lifetime.signal.aborted) await send({ action: 'cancel' });
         else if (stopped) await send({ action: 'stop' });
-        else if (!restoration?.terminal)
+        else if (!portable && !restoration?.terminal)
           for (const [id, snapshot] of snapshots) {
             const lane = lanes.get(id)!;
             if (lane.ended) continue;
@@ -925,6 +936,7 @@ async function runMultiTrackOnce(
         return await running;
       } finally {
         finished = true;
+        scheduling.close();
         stopPolling();
         lifetime.abort();
         await Promise.allSettled([...tasks]);
@@ -934,12 +946,18 @@ async function runMultiTrackOnce(
     };
     const execution = (await executeKeyed(
       adapter,
-      { ...opts, timeline: undefined, signal: options.signal! },
+      {
+        ...opts,
+        timeline: undefined,
+        signal: options.signal!,
+        scheduling: scheduling.media,
+        portableRecovery: !!portable,
+      },
       media,
       engine,
       'continuous',
       (bytes, index) => {
-        const pending = host.write(bytes, index ?? '0');
+        const pending = scheduling.watchWrite(host.write(bytes, index ?? '0'));
         outputReady = pending;
         return pending;
       },

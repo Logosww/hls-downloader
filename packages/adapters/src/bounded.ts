@@ -29,6 +29,7 @@ export async function readBoundedResource(
   transport?: HlsDownloaderBrowserRequestOptions,
   progress?: DownloadProgressTracker,
   budget?: RequestBudget,
+  scheduling?: import('./scheduling').MediaScheduling,
 ): Promise<{ bytes: Uint8Array; url: string }> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)
     throw new HlsDownloaderError(Code.RESOURCE_LIMIT_EXCEEDED, 'Invalid resource limit');
@@ -45,6 +46,7 @@ export async function readBoundedResource(
     budget?.request(attempt > 1);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let retryable = true;
+    let retryAfter: string | null = null;
     if (progress) {
       progress.activeRequests++;
       if (attempt > 1) progress.retryCount++;
@@ -61,6 +63,7 @@ export async function readBoundedResource(
       reader = response.body?.getReader();
       if (!response.ok) {
         retryable = isRetryableStatus(response.status);
+        retryAfter = response.headers.get('retry-after');
         throw new HlsDownloaderError(code, 'Resource request failed', {
           status: response.status,
           attempt,
@@ -105,6 +108,7 @@ export async function readBoundedResource(
           retryable = false;
           throw new HlsDownloaderError(code, 'Range response is too long');
         }
+        if (scheduling?.pace) await scheduling.pace(part.value.length, signal);
         chunks.push(part.value);
       }
       if (
@@ -114,6 +118,7 @@ export async function readBoundedResource(
         retryable = false;
         throw new HlsDownloaderError(code, 'Incomplete byte range');
       }
+      scheduling?.success?.(size);
       const bytes = new Uint8Array(size);
       let position = 0;
       for (const chunk of chunks) {
@@ -126,6 +131,7 @@ export async function readBoundedResource(
       };
     } catch (error) {
       assertActive(signal);
+      scheduling?.failure?.(error, retryAfter);
       if (
         error instanceof HlsDownloaderError &&
         (error.code === Code.REQUEST_POLICY_DENIED || error.code === Code.RESOURCE_LIMIT_EXCEEDED)
@@ -150,6 +156,6 @@ export async function readBoundedResource(
         }
       }
     }
-    await waitForRetry(attempt, signal);
+    await waitForRetry(attempt, signal, undefined, retryAfter);
   }
 }

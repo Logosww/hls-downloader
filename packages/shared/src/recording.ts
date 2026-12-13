@@ -65,7 +65,22 @@ export type HlsEngineDownloadStats = {
   bufferedBytes: string;
   peakBufferedBytes: string;
 };
+export type HlsDownloadWindow = { concurrency: number; bufferBytes: number };
+export type HlsDownloadWindowStatus = {
+  revision: string;
+  concurrency: number;
+  bufferBytes: string;
+  overTarget: boolean;
+};
+export type HlsDownloadControl = {
+  readonly operationId: string;
+  /** A successful manual update takes over from adaptive scheduling for this session. */
+  setDownloadWindow(target: HlsDownloadWindow): Promise<HlsDownloadWindowStatus>;
+  metrics(): Promise<HlsEngineMetrics>;
+};
 export type HlsEngineMetrics = {
+  /** Absent when recording stops before an engine session is created. */
+  downloadWindow?: HlsDownloadWindowStatus;
   scope: 'session';
   inputs: HlsRecordingProgress[];
   downloads: HlsEngineDownloadStats;
@@ -131,6 +146,9 @@ export type HlsRecordingOptions<O extends HlsRecordingOutput = HlsRecordingOutpu
       | 'variant'
       | 'audio'
       | 'decryption'
+      | 'adaptiveConcurrency'
+      | 'maxDownloadBytesPerSecond'
+      | 'onDownloadControl'
       | 'downloadConcurrency'
       | 'downloadBufferBytes'
     > & {

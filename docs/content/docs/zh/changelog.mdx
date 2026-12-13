@@ -8,6 +8,21 @@ description: '本项目的所有重要变更。'
 格式遵循 [Keep a Changelog](https://keepachangelog.com/)，
 版本号遵循 [语义化版本](https://semver.org/)。
 
+## [未发布]
+
+### 新增
+
+- BrowserAdapter 新增 `downloadToStorage()`，支持有限点播断点续传和离线重开已完成的 fMP4，可用 `removeStoredDownload()` 清理任务。`inspect()` 可检查媒体和浏览器存储支持情况。
+- 下载和录制支持按需开启自适应并发、单任务限速，并可通过 `onDownloadControl` 在线调整下载窗口。进度和报告提供目标窗口信息。
+
+### 变更
+
+- 可重试请求会遵循可读取的 `Retry-After` 响应头。尝试次数上限仍包含首次请求。
+
+### 修复
+
+- 流式下载和录制现在会在单次调用未指定 `maxRetry` 时使用全局配置。
+
 ## [4.5.0] - 2026-12-13
 
 ### 新增

@@ -69,6 +69,7 @@ pub fn query(text: &str) -> String {
         let id = |s: &str| InputId::new(s).map_err(|_| error("UNSUPPORTED_OUTPUT", "InvalidInput"));
         let output = match q.output.as_str() {
             "blob" => OutputTarget::Mp4Bytes,
+            "store-fmp4" => OutputTarget::RecoverableFragmentedStore,
             "writable" => OutputTarget::FragmentedWriter,
             "file-mp4" => OutputTarget::NativeStreamingFile,
             "file-fmp4" => OutputTarget::FragmentedFile,

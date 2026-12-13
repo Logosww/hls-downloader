@@ -1,18 +1,10 @@
 {
+  "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "rootDir": ".",
+    "rootDir": "..",
     "paths": {
       "@/*": ["."]
     },
-    "types": ["node"],
-    "declaration": true,
-    "emitDeclarationOnly": true,
-    "module": "ESNext",
-    "strict": true,
-    "allowSyntheticDefaultImports": true,
-    "isolatedDeclarations": true,
-    "esModuleInterop": true,
-    "target": "ESNext",
     "outDir": "dist"
   },
   "exclude": ["node_modules", "dist"],

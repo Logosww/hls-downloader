@@ -4,6 +4,7 @@ import { getInternalAdapter } from '@hls-downloader/shared';
 
 const evidence = {
   BrowserAdapter: {
+    browserRecovery: 'browser/engine-smoke: OPFS, IndexedDB, Web Locks and WASM replay',
     liveRecording:
       'recording.integration: open encrypted inputs, controls, backpressure and native/Chrome parity',
     aes128: 'keyed.integration: independent decode, offset timelines, all output modes',
@@ -25,6 +26,7 @@ describe('capability evidence', () => {
     const mapped = evidence.BrowserAdapter;
     for (const key of [
       'liveRecording',
+      'browserRecovery',
       'aes128',
       'download',
       'stream',

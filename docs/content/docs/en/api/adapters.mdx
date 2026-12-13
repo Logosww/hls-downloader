@@ -147,12 +147,13 @@ The native addon must match your operating system and Node.js ABI. Pre-built bin
 | `alternateAudio`    | true    | true |
 | `subtitleExport`    | true    | true |
 | `resumableDownload` | false   | true |
+| `browserRecovery` | true | — |
 
 Use `downloadToWritable()` for bounded media buffers and an asynchronous destination. Existing callback streaming behavior is unchanged.
 
 ## Unified Engine output
 
-All HLS download, stream, timeline and recording methods use `hls-engine 1.5.0`.
+All HLS download, stream, timeline and recording methods use `hls-engine 1.6.0`.
 Existing method names remain available. FFmpeg and WebCodecs remain the separate
 transcoding paths. Finite methods require ENDLIST on every selected input;
 `startRecording()` and `startMultiTrackRecording()` also support Live/EVENT refresh.
@@ -312,6 +313,8 @@ reports `subtitleResources` and `subtitleSidecars`; the `subtitles` field in a
 
 ## Recording and recovery
 
+BrowserAdapter supports [browser recovery](/api/hls-downloader#browser-download-recovery) through `downloadToStorage()` for finite fMP4 tasks. `resumableDownload` describes the Node file option.
+
 A recording handle exposes `result`, `stop()`, `cancel()`, VOD `pause()` / `resume()`,
 `endInput(id)` and `restartInput(id, { generation, url? })`. Stop drains accepted
 work; cancellation aborts it. Input EOF and generation controls are independent.
@@ -334,7 +337,7 @@ const recording = node.startRecording({
 `durability` is `flush | sync-all`, defaulting to `sync-all`. Flush does not promise
 power-loss durability. Use an exclusive task directory. Schema-1 tasks are rejected
 with `RESUME_INVALID` and preserved; there is no migration or automatic reset.
-Browser, Blob, borrowed Writable and arbitrary file factories cannot resume.
+Blob, borrowed Writable and arbitrary file factories cannot resume.
 Transcoding and aria2 cannot be combined with Engine recovery.
 
 Before modifying existing output, recovery validates configuration, input/resource
@@ -389,7 +392,7 @@ console.log(decision.rejections, decision.requirements);
 
 Queries use declared container, codecs, encryption, output, playback target and
 recovery conditions; they do not fetch media or replace runtime validation.
-`output` accepts `blob`, `writable`, `file-mp4` and `file-fmp4`. Additional fields
+`output` accepts `blob`, `writable`, `store-fmp4`, `file-mp4` and `file-fmp4`. Additional fields
 include `mode`, `range`, `embeddedAudio`, `subtitles`, `decodeGaps`, `maxBytes`,
 `resume` and `experimentalGcm`. A supported container does not guarantee playback
 in a particular browser/player. Errors preserve resource/sample context (input,
@@ -452,6 +455,8 @@ Failures use `code: 'TIMELINE_FAILED'`. With `reason: 'AacTimestampOverlap'`, `a
 ### Concurrent media downloads
 
 All Engine download, streaming, multi-track and recording methods accept `downloadConcurrency` and `downloadBufferBytes`. Per-call values override `globalOptions.download.concurrency` and `globalOptions.download.downloadBufferBytes`. Defaults are 4 downloads and 64 MiB; set concurrency to 1 for serial reads.
+
+Both adapters support `adaptiveConcurrency`, `maxDownloadBytesPerSecond` and per-session `onDownloadControl` on these paths. Node rejects these scheduling controls with aria2.
 
 The byte budget covers reservations for in-flight and ready, unconsumed media downloads, not total output size or total process memory. Each read reserves its declared byte-range length or `decryption.limits.resourceBytes` (16 MiB by default). The budget can reduce effective concurrency. Both settings must be positive safe integers; with concurrency above 1, the budget must accommodate at least one maximum-size resource. Invalid settings reject with `RESOURCE_LIMIT_EXCEEDED`.
 

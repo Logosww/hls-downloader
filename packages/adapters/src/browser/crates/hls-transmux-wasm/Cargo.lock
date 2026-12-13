@@ -222,9 +222,9 @@ dependencies = [
 
 [[package]]
 name = "hls-engine"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96cd195fafc20953012c3c49938d18a20c585f4d4943b314089eb2b31855a28"
+checksum = "8538eaecefa5a21b6c23d89558f1a19f9e3c8d9124f321da14c43e314b343508"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -248,6 +248,7 @@ dependencies = [
  "js-sys",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "url",
  "wasm-bindgen",

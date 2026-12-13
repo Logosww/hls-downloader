@@ -73,6 +73,9 @@ pub struct Request {
     keyed: super::Request,
     recording: Options,
     multitrack: Option<Selection>,
+    #[cfg(target_arch = "wasm32")]
+    #[serde(default)]
+    portable_inputs: Vec<(String, Snapshot)>,
     #[cfg(not(target_arch = "wasm32"))]
     recovery: Option<super::recovery::Config>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -83,7 +86,7 @@ pub struct Request {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Options {
     vod: bool,
-    download_concurrency: Option<usize>,
+    download_concurrency: Option<u32>,
     download_buffer_bytes: Option<u64>,
     output_type: String,
     format: String,
@@ -100,6 +103,16 @@ struct Options {
     timeline: Timeline,
 }
 pub fn failure(e: EngineError) -> Value {
+    if let Some((stage, reason)) = e.store_error() {
+        let code = match reason {
+            StoreError::Unsupported => "UNSUPPORTED_OUTPUT",
+            StoreError::Conflict => "RESUME_CONFLICT",
+            StoreError::Corruption => "RESUME_INVALID",
+            StoreError::Cancelled => "ABORTED",
+            _ => "RESUME_IO_FAILED",
+        };
+        return json!({"error":{"code":code,"phase":format!("{stage:?}"),"reason":format!("{reason:?}")}});
+    }
     let code = if e.kind() == EngineErrorKind::ResumeConflict {
         "RESUME_CONFLICT"
     } else if e.kind() == EngineErrorKind::ResumeCorruption {
@@ -310,6 +323,8 @@ pub struct Bridge {
     subtitle_samples: usize,
     subtitle_bytes: usize,
     output: Outputs,
+    #[cfg(target_arch = "wasm32")]
+    store: Option<js_sys::Function>,
     kind: String,
     format: OutputFormat,
     #[cfg(not(target_arch = "wasm32"))]
@@ -329,13 +344,15 @@ impl Bridge {
         text: &str,
         host: Arc<dyn Host>,
         output: Arc<dyn OutputHost>,
+        #[cfg(target_arch = "wasm32")] store: Option<js_sys::Function>,
+        #[cfg(target_arch = "wasm32")] archive: Option<Vec<u8>>,
     ) -> std::result::Result<Self, Value> {
         let envelope: Value = serde_json::from_str(text).map_err(|_| invalid())?;
-        if envelope["bridgeVersion"] != 3 || envelope["wireVersion"] != 4 {
+        if envelope["bridgeVersion"] != 4 || envelope["wireVersion"] != 4 {
             return Err(error("BRIDGE_VERSION_MISMATCH", "wireVersion"));
         }
         let r: Request = serde_json::from_value(envelope).map_err(|_| invalid())?;
-        if r.bridge_version != 3 || r.keyed.wire_version != 4 {
+        if r.bridge_version != 4 || r.keyed.wire_version != 4 {
             return Err(error("BRIDGE_VERSION_MISMATCH", "wireVersion"));
         }
         let k = &r.keyed;
@@ -368,7 +385,7 @@ impl Bridge {
         let playback_capacity = o.max_bytes;
         let playback_preserves_gaps = o.timeline.gap_policy.as_deref() != Some("collapse");
         let mut options = EngineOptions::default()
-            .with_download_concurrency(o.download_concurrency.unwrap_or(4))
+            .with_download_concurrency(o.download_concurrency.unwrap_or(4) as usize)
             .with_aac_timestamp_policy(
                 o.timeline
                     .aac_timestamp_policy
@@ -526,7 +543,32 @@ impl Bridge {
         }
         .map_err(failure)?;
         #[cfg(target_arch = "wasm32")]
-        let session = EngineSession::new(inputs, keys, options).map_err(failure)?;
+        let session = {
+            if (o.output_type == "store-fmp4") != store.is_some()
+                || (store.is_none() && archive.is_some())
+                || (store.is_some() && o.format != "fmp4")
+            {
+                return Err(invalid());
+            }
+            let session = if let Some(bytes) = archive {
+                let cp = PortableCheckpoint::from_bytes(&bytes).map_err(failure)?;
+                EngineSession::restore_portable(inputs, keys, options, cp)
+            } else {
+                EngineSession::new(inputs, keys, options)
+            }
+            .map_err(failure)?;
+            // The portable writer freezes the VOD queues on its very first poll.
+            if store.is_some() {
+                for (id, snapshot) in &r.portable_inputs {
+                    let input = InputId::new(id).map_err(|_| invalid())?;
+                    session
+                        .handle()
+                        .accept_snapshot(&input, &parse(snapshot, id)?)
+                        .map_err(failure)?;
+                }
+            }
+            session
+        };
         let mut session = session;
         if selection
             .subtitle_tracks
@@ -586,6 +628,8 @@ impl Bridge {
             subtitle_bytes: b.sample_bytes.unwrap_or(64 * 1024 * 1024),
             session: Mutex::new(Some(session)),
             output: outputs,
+            #[cfg(target_arch = "wasm32")]
+            store,
             kind: o.output_type.clone(),
             format,
             #[cfg(not(target_arch = "wasm32"))]
@@ -664,6 +708,23 @@ impl Bridge {
         // A snapshot must not wake the writer or enter the recovery journal.
         if action.as_deref() == Some("metrics") {
             return json!(self.handle.metrics());
+        }
+        // Runtime policy is session-local and never enters the recovery journal.
+        if action.as_deref() == Some("setDownloadWindow") {
+            #[derive(Deserialize)]
+            struct Update {
+                target: DownloadWindow,
+            }
+            let Ok(update) = serde_json::from_str::<Update>(text) else {
+                return error("RESOURCE_LIMIT_EXCEEDED", "InvalidOptions");
+            };
+            return match self.handle.set_download_window(update.target) {
+                Ok(status) => json!(status),
+                Err(e) if e.kind() == EngineErrorKind::InvalidOptions => {
+                    error("RESOURCE_LIMIT_EXCEEDED", "InvalidOptions")
+                }
+                Err(e) => failure(e),
+            };
         }
         if action.as_deref() == Some("subtitleResource") {
             return super::subtitle::read_text(
@@ -812,6 +873,17 @@ impl Bridge {
                     }
                     return result;
                 }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(store) = &self.store {
+                    return session
+                        .write_recoverable_to_store(
+                            &mut crate::portable::Lease(store.clone()),
+                            CheckpointDurability::Flush,
+                        )
+                        .await
+                        .map(report)
+                        .map_err(failure);
+                }
                 if self.kind == "blob" {
                     let (bytes, report) = session
                         .into_bytes(self.capacity, self.format)
@@ -891,7 +963,10 @@ impl Bridge {
         }
         let close = self.output.drain().await;
         match result {
-            Ok(report) if close.is_ok() => json!({"report":report,"totalSegments":0}),
+            Ok(mut report) if close.is_ok() => {
+                report["download_window"] = json!(self.handle.metrics().download_window());
+                json!({"report":report,"totalSegments":0})
+            }
             Ok(_) => error("OUTPUT_WRITE_FAILED", "close"),
             Err(e) => e,
         }

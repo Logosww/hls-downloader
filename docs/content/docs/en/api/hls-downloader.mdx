@@ -397,6 +397,62 @@ Requests use the configured headers, credential scope, request policy, retry set
 - Host limits default to `maxRequests: 32`, `maxReceivedBytes: 67108864` and `timeoutMs: 30000`. `transport` counts attempts, retries and response bytes read, including manifests, built-in HTTP keys and full Range responses. Node counts redirect hops. Browser-internal redirects and requests inside custom resolvers are opaque.
 - Host budget exhaustion rejects with `RESOURCE_LIMIT_EXCEEDED` and the limit name in `reason`. Cancellation rejects with `ABORTED`. Read, media and authentication failures reject with typed errors. Engine failures include `probeFailure` with stage, slot and error kinds.
 
+## Browser download recovery
+
+Use `downloadToStorage()` on a secure origin. Keep the task ID and selection in your app. Request a new task explicitly, then use the same inputs with `mode: 'resume'` after a refresh or interruption.
+
+```ts
+const task = { url, taskId: 'lesson-42' };
+const { plan } = await browser.inspect({ url, resume: true, probe: 'minimal' });
+if (plan.resumeSupported === true) {
+  const { file } = await browser.downloadToStorage({ ...task, mode: 'create' });
+  console.log(file.size);
+}
+```
+
+To retry or export a completed task, supply a destination you acquired separately. Keep the task until the export finishes.
+
+```ts
+const { file } = await browser.downloadToStorage({ ...task, mode: 'resume' });
+await file.stream().pipeTo(destination);
+await browser.removeStoredDownload(task.taskId);
+```
+
+- A browser inspection with `resume: true` defaults to `output: 'store-fmp4'`. Explicit Blob and Writable targets stay non-resumable. `plan.capability` describes the engine protocol. `plan.storage` checks OPFS, IndexedDB and Web Locks and reports estimated origin usage and quota in decimal bytes when available. It cannot reserve space or guarantee access. Check `resumeReason` for a rejection or missing evidence. Without a conclusive probe, support may be `null`.
+- Use a complete, ended VOD with AVC or AAC-LC in MPEG-TS or fMP4. Select embedded tracks or one external AAC track with `audio`. Whole-resource AES-128, including encrypted MAPs, requires a `decryption.keyResolver` returning a stable, nonempty `version`. For encrypted inspection, also set `allowKeyResolution: true`. Live, EVENT, gaps, byte ranges, clipping, AAC repair, subtitles, splitting, transcoding and classic MP4 are excluded.
+- Reuse the exact entry URL, variant and audio selection. Until finalization, selected media playlist locations and text must match. Refresh credentials through headers or the transport. Only digests, display metadata and the engine checkpoint are kept alongside private media. Use non-secret track labels. Replay checks pending resources and the entire committed output prefix. It does not refetch every historical segment. Scheduling settings may change on resume.
+- `create` refuses existing data. `resume` refuses missing checkpoints. Abort with `signal` and wait for rejection before reopening. Only confirmed checkpoints count for recovery. The browser flushes writes without promising power-loss durability. Browser storage may be evicted. Finalizing and completed tasks reopen offline after output verification. Keep the returned `File` backed by storage until the last reader finishes.
+- `RESUME_CONFLICT` covers competing tabs and changed selections or key versions. `RESUME_INVALID` indicates missing or damaged data. For `RESUME_IO_FAILED`, check `phase` and `reason` (for example `Quota` or `PermissionDenied`). Restore access and reopen the task. To discard an incomplete or corrupt task, call `removeStoredDownload(taskId)` explicitly. Browser and Node recovery data are independent.
+
+## Runtime download scheduling
+
+Engine downloads, streams, multi-track exports and recordings use a fixed window by default. Set `adaptiveConcurrency` and `maxDownloadBytesPerSecond` per call or under the instance's `download` options. Per-call values take precedence. The controls apply to the download stage of transcoding. Standalone inspection and aria2 have independent transports.
+
+```ts
+await downloader.download({
+  url,
+  adaptiveConcurrency: true,
+  downloadConcurrency: 4,
+  downloadBufferBytes: 64 * 1024 * 1024,
+  maxDownloadBytesPerSecond: 2 * 1024 * 1024,
+  onProgress({ engine }) {
+    console.log(engine?.downloadWindow, engine?.downloads);
+  },
+});
+```
+
+- **Adaptive concurrency** starts with up to four slots, bounded by `downloadConcurrency`. HTTP 429 or 503 and consecutive timeouts reduce the target. Repeated throttling or a readable `Retry-After` postpones further increases. With steady throughput and a full window, the target can grow one slot at a time. A blocked writable temporarily limits prefetch without resetting the network estimate. The byte budget always applies. If the server has a known concurrency limit, set `downloadConcurrency` to that limit to avoid probing beyond it.
+- **Rate limiting** requires a positive safe integer in bytes per second. All selected media tracks share the limit, including MAP bodies, retries and full responses to Range requests. The reader paces chunks, so short bursts are possible. Playlists, keys, subtitles and cache hits are excluded.
+- **Retries** wait for the longer of the existing backoff and a readable `Retry-After` delay in seconds or HTTP date. Cross-origin servers may need to expose this header through CORS. The set of retryable responses is unchanged. `maxRetry` includes the first attempt. Aborting interrupts both waits.
+
+Pass `onDownloadControl(control)` to keep a handle for the current engine session. It works without progress sampling. Call `await control.metrics()` for a snapshot or `await control.setDownloadWindow({ concurrency: 2, bufferBytes: 33554432 })` to replace both targets. A successful manual update takes over from adaptive scheduling for that session. Each AAC repair attempt gets a fresh handle. Stale handles reject calls with `reason: 'Closed'`.
+
+Concurrency must be a positive 32-bit unsigned integer. The byte budget must be a positive safe integer and, above one slot, cover at least one `decryption.limits.resourceBytes` (default 16 MiB). Invalid updates reject with `RESOURCE_LIMIT_EXCEEDED` and leave the writer and previous target intact.
+
+Increasing either limit can start more parallel reads while every current request is still pending. A queued segment needs both a free slot and enough remaining byte budget. The returned promise confirms the target. It does not wait for new requests to start or override pause or write backpressure.
+
+The returned status, `engine.downloadWindow` and `report.downloadWindow` expose `concurrency`, decimal strings `bufferBytes` and `revision`, and `overTarget`. Revision starts at zero per session and changes only for a different target. After shrinking, existing work drains in order. `overTarget` is true while slots or reservations exceed the new limits. Switching to serial preserves the historical peak.
+
 ## Download progress
 
 Pass `onProgress` per operation to sample an engine-backed download, stream, multi-track export or recording. Sampling is off by default. `progressIntervalMs` accepts a positive integer up to 2147483647 and defaults to 250 ms. The existing `onEvent` segment counts are unchanged.
@@ -419,11 +475,11 @@ Once sampling starts, `HlsDownloadProgress` includes `elapsedMs` and ends with o
 - `downloadedBytes` counts validated media consumed in order. `committedBytes` counts logically committed input. Both use the selected range before decryption. `mapBytes` counts initialization data separately. Operation totals avoid double counting cached AAC repair attempts.
 - `speed` measures recent ordered input in bytes per second after at least 250 ms. `estimatedTotalBytes` is available for full finite downloads with explicit byte ranges for all media and no recovery. `eta` estimates remaining download seconds only with a known total and a positive rate.
 - `engine` is an optional session snapshot. `engine.inputs[]`, recording progress events and `report.inputs[]` expose the three input byte counters. On recovery they start fresh, even when segment counts and output include earlier work. `engine.bytesWritten` is absolute engine output and may change during MP4 finalization. For transcoding it measures the intermediate file or Blob.
-- `engine.downloads` shows shared prefetch slots (`inFlight`, `ready`), reserved bytes, actual ready bytes and their peak (`reservedBytes`, `bufferedBytes`, `peakBufferedBytes`). These slots count engine tasks independently of HTTP requests. Serial mode reports zeros. `report.downloads` retains the peak after the window empties, even without a callback.
+- `engine.downloads` shows shared prefetch slots (`inFlight`, `ready`), reserved bytes, actual ready bytes and their peak (`reservedBytes`, `bufferedBytes`, `peakBufferedBytes`). These slots count engine tasks independently of HTTP requests. Sessions that stay serial report zeros. `report.downloads` retains the peak after the window empties, even without a callback.
 
 ## Unified Engine output
 
-All HLS download, stream, timeline and recording methods use `hls-engine 1.5.0`.
+All HLS download, stream, timeline and recording methods use `hls-engine 1.6.0`.
 Existing method names remain available. FFmpeg and WebCodecs remain the separate
 transcoding paths. Finite methods require ENDLIST on every selected input;
 `startRecording()` and `startMultiTrackRecording()` also support Live/EVENT refresh.
@@ -549,7 +605,7 @@ const recording = node.startRecording({
 `durability` is `flush | sync-all`, defaulting to `sync-all`. Flush does not promise
 power-loss durability. Use an exclusive task directory. Schema-1 tasks are rejected
 with `RESUME_INVALID` and preserved; there is no migration or automatic reset.
-Browser, Blob, borrowed Writable and arbitrary file factories cannot resume.
+Blob, borrowed Writable and arbitrary file factories cannot resume.
 Transcoding and aria2 cannot be combined with Engine recovery.
 
 Before modifying existing output, recovery validates configuration, input/resource
@@ -604,7 +660,7 @@ console.log(decision.rejections, decision.requirements);
 
 Queries use declared container, codecs, encryption, output, playback target and
 recovery conditions; they do not fetch media or replace runtime validation.
-`output` accepts `blob`, `writable`, `file-mp4` and `file-fmp4`. Additional fields
+`output` accepts `blob`, `writable`, `store-fmp4`, `file-mp4` and `file-fmp4`. Additional fields
 include `mode`, `range`, `embeddedAudio`, `subtitles`, `decodeGaps`, `maxBytes`,
 `resume` and `experimentalGcm`. A supported container does not guarantee playback
 in a particular browser/player. Errors preserve resource/sample context (input,

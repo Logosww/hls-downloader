@@ -4,6 +4,8 @@ import {
   fetchWithRetry,
   isRetryableStatus,
   normalizeMaxAttempts,
+  retryAfterMs,
+  waitForRetry,
   retryDelayMs,
 } from '../packages/adapters/src/browser/retry';
 
@@ -82,5 +84,59 @@ describe('browser retry contract', () => {
     expect(retryDelayMs(10, 0.5)).toBe(4_000);
     expect([408, 425, 429, 500, 599].every(isRetryableStatus)).toBe(true);
     expect([400, 401, 404].some(isRetryableStatus)).toBe(false);
+  });
+});
+
+describe('Retry-After', () => {
+  it('accepts delta seconds and HTTP dates, ignoring invalid values', () => {
+    const now = Date.UTC(2026, 11, 13);
+    expect(retryAfterMs(' 12 ', now)).toBe(12000);
+    expect(retryAfterMs(new Date(now + 3000).toUTCString(), now)).toBe(3000);
+    for (const header of [
+      null,
+      '-1',
+      '1.5',
+      '9'.repeat(30),
+      'invalid',
+      new Date(now - 5000).toUTCString(),
+    ])
+      expect(retryAfterMs(header, now)).toBe(0);
+  });
+
+  it.each([
+    ['2', 2000],
+    ['0', 250],
+    ['broken', 250],
+  ] as const)('keeps backoff as a floor for %s', async (header, ms) => {
+    vi.useFakeTimers();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(null, { status: 429, headers: { 'Retry-After': header } }),
+      )
+      .mockResolvedValueOnce(new Response('ok'));
+    vi.stubGlobal('fetch', transport);
+    const task = fetchWithRetry({
+      url: 'https://example.test/media',
+      maxAttempts: 2,
+      random: () => 0.5,
+      errorCode: HlsDownloaderErrorCode.SEGMENT_FETCH_FAILED,
+    });
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(transport).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(task).resolves.toMatchObject({ status: 200 });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('slices a large delay without overflowing and cancels the remaining wait', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const task = waitForRetry(1, controller.signal, undefined, '3000000');
+    await vi.advanceTimersByTimeAsync(0x7fffffff);
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await expect(task).rejects.toMatchObject({ code: 'ABORTED' });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

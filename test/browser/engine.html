@@ -1,6 +1,8 @@
 <!doctype html><html><body><script type="module">
 import { HlsDownloader } from '/packages/core/src/index.ts';
 import { BrowserAdapter } from '/packages/adapters/src/browser/index.ts';
+import * as storage from './storage.ts';
+window.storageTest = storage;
 window.runEngine = async () => {
   const downloader=new HlsDownloader({adapter:BrowserAdapter});
   const results=[];
@@ -8,6 +10,26 @@ window.runEngine = async () => {
     const e=await downloader.download(options).catch(e=>e);
     if(e.code!==code)throw Error(`Expected ${code}, received ${e.code}`);
   };
+  // Keep the first request pending until a byte-only increase admits the second.
+  const second=Promise.withResolvers();
+  let windowControl;
+  const expanded=await downloader.downloadToStream({
+    url:location.origin+'/gcm/ts/media.m3u8',
+    decryption:{experimentalGcm:true},
+    downloadConcurrency:2,downloadBufferBytes:16*1024*1024,maxRetry:1,
+    signal:AbortSignal.timeout(5000),
+    onDownloadControl:c=>{windowControl=c;},
+    browserRequest:{fetch:async(url,init)=>{
+      if(url.endsWith('/segment-00.ts')){
+        await windowControl.setDownloadWindow({concurrency:2,bufferBytes:32*1024*1024});
+        await second.promise;
+      }
+      if(url.endsWith('/segment-01.ts'))second.resolve();
+      return fetch(url,init);
+    }},
+  },()=>{});
+  if(expanded.report.downloadWindow.revision!=='1'||expanded.report.inputs[0].committed!=='2')
+    throw Error('Failed to grow the byte budget during a pending read');
   for(const kind of ['ts','fmp4','packed']){
     const url=location.origin+`/gcm/${kind}/media.m3u8`;
     await reject({url},'UNSUPPORTED_ENCRYPTION');
@@ -18,12 +40,20 @@ window.runEngine = async () => {
        probed.probe.usage.resourceReads!==(kind==='fmp4'?2:1)||!probed.plan.capability?.supported)
       throw Error('Unexpected '+kind+' inspection '+JSON.stringify(probed));
     const samples=[];
+    let control;
     const r=await downloader.download({
       url,decryption:{experimentalGcm:true},progressIntervalMs:5,
       onProgress:p=>samples.push(p),
+      onDownloadControl:c=>{
+        control=c;
+        return c.setDownloadWindow({concurrency:1,bufferBytes:1024});
+      },
     });
     const bytes=new Uint8Array(await (await fetch(r.blobURL)).arrayBuffer());URL.revokeObjectURL(r.blobURL);
     const final=samples.at(-1);
+    if(final.engine.downloadWindow.revision!=='1'||r.report.downloadWindow.concurrency!==1||
+       r.report.downloads.peakBufferedBytes!=='0'||(await control.metrics().catch(e=>e)).reason!=='Closed')
+      throw Error('Invalid download window');
     if(final.phase!=='completed'||final.engine.bytesWritten!==String(bytes.length)||
        final.receivedBytes!==String(BigInt(final.downloadedBytes)+BigInt(final.mapBytes))||
        final.committedBytes!==r.report.inputs[0].committedBytes||

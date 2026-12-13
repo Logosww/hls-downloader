@@ -15,6 +15,7 @@ import { executeKeyed, keyedOptions, type KeyedEngine } from './keyed';
 import {
   declaredMediaBytes,
   selectionReader,
+  portableRejection,
   validateSelection,
   type PreparedInputs,
 } from './selection';
@@ -182,7 +183,9 @@ async function plan(
       ? mode === 'vod'
         ? 'file-mp4'
         : 'file-fmp4'
-      : 'writable');
+      : options.resume && adapter.capabilities.browserRecovery
+        ? 'store-fmp4'
+        : 'writable');
   const result: HlsInspection['plan'] = {
     output,
     embeddedAudio,
@@ -190,8 +193,18 @@ async function plan(
     resumeSupported: null,
     transcodeRequired: null,
   };
+  const store = output === 'store-fmp4';
+  if (store) {
+    result.resumeReason = portableRejection(selected, options.decryption, embeddedAudio);
+    if (result.resumeReason) result.resumeSupported = false;
+  }
   const facts = report && evidence(report);
-  if (!facts) return result;
+  if (!facts) {
+    if (store)
+      result.resumeReason ??=
+        report?.inputs.find((i) => i.status !== 'complete')?.stopReason ?? 'ProbeRequired';
+    return result;
+  }
   let ranges = false,
     encryptedRanges = false;
   for (const [, s] of selected.snapshots)
@@ -214,11 +227,16 @@ async function plan(
   const query: HlsCapabilityQuery = {
     inputs: facts,
     output,
-    mode,
+    mode:
+      store &&
+      mode === 'vod' &&
+      selected.snapshots.some(([, s]) => s.metadata.playlistType === 'Event')
+        ? 'event'
+        : mode,
     range,
     embeddedAudio,
     playbackTarget: options.playbackTarget,
-    resume: options.resume,
+    resume: store || options.resume,
     experimentalGcm: options.decryption?.experimentalGcm,
     decodeGaps: inputs.some((i) => i.gapCount > 0),
     maxBytes: output === 'blob' ? (options.maxBytes ?? 256 * MiB) : undefined,
@@ -226,7 +244,11 @@ async function plan(
   result.capability = await adapter.queryCapability(query);
   if (result.capability.supported) result.transcodeRequired = false;
   result.resumeSupported = false;
-  if (adapter.capabilities.resumableDownload && output.startsWith('file-')) {
+  if (store) {
+    result.resumeSupported = result.capability.supported && !result.resumeReason;
+    result.resumeRequirements = result.capability.requirements;
+    result.resumeReason ??= result.capability.rejections[0]?.dimension;
+  } else if (adapter.capabilities.resumableDownload && output.startsWith('file-')) {
     const recovery = options.resume
       ? result.capability
       : await adapter.queryCapability({ ...query, resume: true });
@@ -241,6 +263,7 @@ export async function inspect(
   options: HlsInspectOptions,
   transport: (redirect: () => void) => HlsDownloaderBrowserRequestOptions | undefined,
   bridge: ProbeBridge,
+  inspectStorage?: () => Promise<NonNullable<HlsInspection['plan']['storage']>>,
 ): Promise<HlsInspection> {
   const start = performance.now();
   assertActive(options.signal);
@@ -264,6 +287,7 @@ export async function inspect(
     options.output !== undefined &&
     ![
       'writable',
+      ...(adapter.capabilities.browserRecovery ? ['store-fmp4'] : []),
       ...(adapter.capabilities.persistentOutput ? ['file-mp4', 'file-fmp4'] : ['blob']),
     ].includes(options.output)
   )
@@ -358,6 +382,13 @@ export async function inspect(
       plan(adapter, options, selected, manifest.inputs, embedded, probe),
       signal,
     );
+    if (decision.output === 'store-fmp4' && inspectStorage) {
+      decision.storage = await cancellable(inspectStorage(), signal);
+      if (!decision.storage.available) {
+        decision.resumeSupported = false;
+        decision.resumeReason = decision.storage.reason;
+      }
+    }
     const elapsedMs = performance.now() - start;
     if (elapsedMs >= timeoutMs) throw limit('timeoutMs');
     return {

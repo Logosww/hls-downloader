@@ -68,6 +68,22 @@ async fn finite_eof_and_bounded_collection() {
     let handle = engine.handle();
     let initial = handle.metrics();
     assert_eq!(initial.scope(), "session");
+    assert_eq!(initial.download_window().revision(), 0);
+    let parallel = DownloadWindow::new(2, 32 << 20);
+    let applied = handle.set_download_window(parallel).unwrap();
+    assert_eq!(applied.revision(), 1);
+    assert_eq!(
+        handle
+            .set_download_window(DownloadWindow::new(2, 1))
+            .unwrap_err()
+            .kind(),
+        EngineErrorKind::InvalidOptions
+    );
+    assert_eq!(handle.metrics().download_window(), &applied);
+    assert_eq!(
+        engine.handle().set_download_window(parallel).unwrap(),
+        applied
+    );
     assert_eq!(initial.inputs()[0].downloaded_bytes(), 0);
     assert_eq!(initial.downloads(), &EngineDownloadStats::default());
     let (bytes, report) = engine
@@ -87,6 +103,13 @@ async fn finite_eof_and_bounded_collection() {
     assert_eq!(metrics.downloads(), report.media().download_stats());
     assert_eq!(metrics.bytes_written(), report.media().bytes_written());
     assert_eq!(metrics.bytes_written(), bytes.len() as u64);
+    assert_eq!(
+        handle
+            .set_download_window(DownloadWindow::new(1, 1))
+            .unwrap_err()
+            .kind(),
+        EngineErrorKind::Closed
+    );
     assert_eq!(
         session(None)
             .into_bytes(32, OutputFormat::FragmentedMp4)
@@ -232,4 +255,87 @@ async fn classic_file_preserves_decode_gaps() {
         classic_hashes, fragmented_hashes,
         "hls-engine registry classic finalization changed decoded audio payloads"
     );
+}
+
+// No source completes. The first writer poll after growth must fill the new slots.
+#[tokio::test]
+async fn window_admission_while_head_pending() {
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct Blocked(AtomicUsize);
+    impl Source for Blocked {
+        fn read_text<'a>(
+            &'a self,
+            _: &'a SourceLocation,
+        ) -> BoxFuture<'a, SourceResult<TextResource>> {
+            unreachable!()
+        }
+        fn read_bytes<'a>(
+            &'a self,
+            _: &'a SourceLocation,
+            _: Option<&'a ByteRange>,
+        ) -> BoxFuture<'a, SourceResult<Vec<u8>>> {
+            Box::pin(async {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            })
+        }
+    }
+
+    for pending in [false, true] {
+        let source = Arc::new(Blocked::default());
+        let id = InputId::new("primary").unwrap();
+        let keys = KeySession::new(
+            "test",
+            "test",
+            Arc::new(NoKeys),
+            Arc::new(Clock),
+            KeySessionOptions::default(),
+        )
+        .unwrap();
+        let engine = EngineSession::new(
+            EngineInputs::new(
+                EngineInput::new(id.clone(), source.clone()),
+                EmbeddedAudio::Keep,
+            ),
+            keys,
+            EngineOptions::default().with_download_concurrency(2),
+        )
+        .unwrap();
+        let mut content = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+        for i in 0..4 {
+            content.push_str(&format!("#EXTINF:1,\n{i}.ts\n"));
+        }
+        content.push_str("#EXT-X-ENDLIST\n");
+        let snapshot = parse_playlist_snapshot(
+            &TextResource {
+                location: SourceLocation::Url(
+                    url::Url::parse("https://fixture.test/list.m3u8").unwrap(),
+                ),
+                content,
+            },
+            PlaylistContext::new(id.clone(), 0),
+        )
+        .unwrap();
+        let handle = engine.handle();
+        handle.accept_snapshot(&id, &snapshot).unwrap();
+        handle.end_input(&id).unwrap();
+        let mut writer = Box::pin(engine.into_bytes(8 << 20, OutputFormat::FragmentedMp4));
+        if pending {
+            assert!(futures::poll!(&mut writer).is_pending());
+            assert_eq!(source.0.load(Ordering::SeqCst), 2);
+        }
+        let status = handle
+            .set_download_window(DownloadWindow::new(4, 64 << 20))
+            .unwrap();
+        assert_eq!(status.concurrency(), 4);
+        assert_eq!(source.0.load(Ordering::SeqCst), if pending { 2 } else { 0 });
+        assert!(futures::poll!(&mut writer).is_pending());
+        assert_eq!(source.0.load(Ordering::SeqCst), 4);
+        assert_eq!(handle.metrics().downloads().in_flight(), 4);
+        drop(writer);
+        assert_eq!(handle.metrics().downloads().in_flight(), 0);
+    }
 }

@@ -1,13 +1,18 @@
 import {
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
-  type HlsMultiTrackOptions,
+  type HlsSubtitleSidecarRequest,
 } from '@hls-downloader/shared';
+import type { EngineOptions } from './multitrack';
 import { cancellable } from './browser/request';
+
+type SidecarCommand =
+  | { action: 'subtitleFinish' }
+  | { action: 'subtitleCommit'; chunks: (HlsSubtitleSidecarRequest & { text: string })[] };
 
 /** One owned writer per current track/output; close on output advance, not at
  * recording end. A blocked write is interruptible even when the sink ignores abort. */
-export function createSidecars(options: HlsMultiTrackOptions, native: boolean) {
+export function createSidecars(options: EngineOptions, native: boolean) {
   const selections = new Map((options.subtitleTracks ?? []).map((t) => [t.id, t]));
   const writers = new Map<
     string,
@@ -70,11 +75,13 @@ export function createSidecars(options: HlsMultiTrackOptions, native: boolean) {
     writers.delete(id);
   };
   return {
-    wire(id: string) {
+    wire(
+      id: string,
+    ): { type: 'file'; path: string } | { type: 'writable' | 'writables' } | undefined {
       const s = selections.get(id)?.sidecar;
       return s && (s.type === 'file' ? { type: s.type, path: s.path } : { type: s.type });
     },
-    async control(r: any) {
+    async control(r: SidecarCommand): Promise<string> {
       if (ended) throw new HlsDownloaderError(Code.ABORTED, 'Subtitle output ended');
       try {
         if (r.action === 'subtitleFinish') {
@@ -131,7 +138,7 @@ export function createSidecars(options: HlsMultiTrackOptions, native: boolean) {
         );
       }
     },
-    abort(cause: unknown) {
+    abort(cause: unknown): void {
       ended = true;
       for (const { writer } of writers.values()) {
         void writer.abort(cause).catch(() => {});

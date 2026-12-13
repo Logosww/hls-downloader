@@ -39,6 +39,28 @@ export type PreparedInputs = {
   primary: Snapshot;
 };
 
+/** Shared manifest checks. Codec and replay validation belong to the engine. */
+export function portableRejection(
+  { snapshots }: PreparedInputs,
+  decryption: RequestOptions['decryption'],
+  embeddedAudio: 'keep' | 'exclude',
+): string | undefined {
+  if (snapshots.length > 2 || (snapshots.length === 2 && embeddedAudio !== 'exclude'))
+    return 'TrackSelection';
+  if (decryption?.experimentalGcm) return 'UnsupportedEncryption';
+  for (const [, { metadata }] of snapshots) {
+    if (!metadata.endList || metadata.playlistType === 'Event' || metadata.iframeOnly)
+      return 'FiniteVodRequired';
+    for (const s of metadata.segments) {
+      if (s.gap || s.range || s.map?.range) return 'WholeResourcesRequired';
+      for (const key of [...s.keys, ...(s.map?.keys ?? [])]) {
+        if (key.method !== 'AES-128') return 'UnsupportedEncryption';
+        if (!decryption?.keyResolver) return 'StableKeyVersionRequired';
+      }
+    }
+  }
+}
+
 /** Use the same master path, rendition policy and final response locations for probes and downloads. */
 export function selectionReader(
   adapter: HlsDownloaderAdapterInternal,
@@ -55,7 +77,10 @@ export function selectionReader(
   automaticAudio: boolean,
   budget?: RequestBudget,
   masters?: HlsInspection['masters'],
-) {
+): {
+  fetchSnapshot(url: string, signal: AbortSignal): Promise<Snapshot>;
+  prepare(): Promise<PreparedInputs>;
+} {
   const read = async (url: string, signal: AbortSignal) => {
     const resource = await readBoundedResource(
       { url },

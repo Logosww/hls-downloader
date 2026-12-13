@@ -125,8 +125,8 @@ export function createProgress(
       await polling;
       tracker.phase = 'finalizing';
     },
-    report({ inputs, downloads, bytesWritten }) {
-      update({ scope: 'session', inputs, downloads, bytesWritten });
+    report({ inputs, downloads, downloadWindow, bytesWritten }) {
+      update({ scope: 'session', inputs, downloads, downloadWindow, bytesWritten });
     },
     finish(error) {
       if (timer === undefined) return;

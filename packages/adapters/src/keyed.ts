@@ -6,6 +6,8 @@ import {
   getDownloadProgress,
 } from '@hls-downloader/shared';
 import type {
+  AdapterCapabilities,
+  HlsDecryptionOptions,
   HlsDownloaderAdapterInternal,
   HlsKeyRequest,
   HlsMediaPlaylist,
@@ -20,7 +22,8 @@ import {
   type EngineBridgeResult,
 } from './renditions';
 
-export const decryptionProfile = Object.freeze({
+type DecryptionProfile = Required<NonNullable<AdapterCapabilities['decryption']>>;
+export const decryptionProfile: DecryptionProfile = Object.freeze({
   experimentalMethods: Object.freeze(['AES-256-GCM'] as const),
   methods: Object.freeze(['AES-128', 'SAMPLE-AES', 'SAMPLE-AES-CTR'] as const),
   profiles: Object.freeze(
@@ -66,7 +69,8 @@ export function parseMediaMetadata(result: string): HlsMediaPlaylist {
   checkEngineResult(value);
   return value as HlsMediaPlaylist;
 }
-const defaults = {
+type ResourceLimits = Required<Omit<NonNullable<HlsDecryptionOptions['limits']>, 'manifestBytes'>>;
+const defaults: ResourceLimits = {
   samples: 65536,
   resourceBytes: 16 * 1024 * 1024,
   waitingBytes: 32 * 1024 * 1024,
@@ -75,7 +79,10 @@ const defaults = {
   cachedKeys: 8,
   keyWaiters: 2,
 };
-export function keyedOptions(options: RequestOptions) {
+export function keyedOptions(options: RequestOptions): {
+  limits: ResourceLimits;
+  formats: NonNullable<HlsDecryptionOptions['keyFormats']>;
+} {
   const limits = {
     ...defaults,
     ...Object.fromEntries(
@@ -107,7 +114,11 @@ export function keyedOptions(options: RequestOptions) {
 let nextScope = 0;
 export async function executeKeyed(
   adapter: HlsDownloaderAdapterInternal,
-  options: RequestOptions & { signal: AbortSignal },
+  options: RequestOptions & {
+    signal: AbortSignal;
+    portableRecovery?: boolean;
+    scheduling?: import('./scheduling').MediaScheduling;
+  },
   media: SelectedMedia,
   engine: KeyedEngine,
   mode: string,
@@ -181,6 +192,7 @@ export async function executeKeyed(
                   options.browserRequest,
                   r.subtitle ? undefined : progress,
                   inspection?.budget,
+                  r.subtitle ? undefined : options.scheduling,
                 )
               ).bytes,
           );
@@ -278,7 +290,11 @@ export async function executeKeyed(
                 (!Number.isSafeInteger(reply.expiresInMs) || reply.expiresInMs < 0))
             )
               return { ...empty, status: 'invalid' };
-            if (!inspection && (options as Record<string, unknown>).resume && !reply.version)
+            if (
+              !inspection &&
+              (options.portableRecovery || (options as Record<string, unknown>).resume) &&
+              !reply.version
+            )
               return { ...empty, status: 'invalid' };
             assertActive(signal);
             return {
@@ -332,6 +348,13 @@ export async function executeKeyed(
       assertActive(options.signal);
       return checked;
     } catch (error) {
+      // A failed replay read is actionable as replay-required, even for an HTTP error.
+      if (
+        options.portableRecovery &&
+        error instanceof HlsDownloaderError &&
+        error.code === Code.RESUME_REPLAY_REQUIRED
+      )
+        originalError = undefined;
       if (originalError instanceof HlsDownloaderError && error instanceof HlsDownloaderError)
         originalError = new HlsDownloaderError(originalError.code, originalError.message, {
           ...error,

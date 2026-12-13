@@ -105,6 +105,9 @@ type HlsDownloaderFetchOptions = {
 type HlsDownloaderGlobalDownloadOptions = {
   headers?: Record<string, string>;
   concurrency?: number;
+  downloadBufferBytes?: number;
+  adaptiveConcurrency?: boolean;
+  maxDownloadBytesPerSecond?: number;
   maxRetry?: number;
 };
 ```
@@ -171,6 +174,9 @@ type HlsDownloaderDownloadOptions = {
   maxRetry?: number;
   downloadConcurrency?: number;
   downloadBufferBytes?: number;
+  adaptiveConcurrency?: boolean;
+  maxDownloadBytesPerSecond?: number;
+  onDownloadControl?: (control: HlsDownloadControl) => void;
   transcode?: HlsDownloaderTranscodeOptions;
   signal?: AbortSignal;
   variant?: VariantSelectOptions;
@@ -236,6 +242,10 @@ export type HlsDownloaderWritableOptions = HlsDownloaderFetchOptions &
 
 Options for `downloadToWritable()`. Returns `HlsDownloaderStreamResult` including `operationId`. `AdapterCapabilities.writableOutput?: boolean` defaults to unsupported when absent.
 
+### `HlsStorageDownloadOptions` / `HlsStorageDownloadResult`
+
+Browser [storage downloads](/api/hls-downloader#browser-download-recovery) require `url`, a stable `taskId` (1–256 characters) and `mode: 'create' | 'resume'`. The result includes `file: File`, `operationId`, `totalSegments` and `report: HlsEngineReport`.
+
 ### `NodeAdapterResumeOptions`
 
 ```ts
@@ -243,7 +253,7 @@ import type { NodeAdapterResumeOptions } from '@logosw/hls-downloader/adapters/n
 // { directory: string; durability?: 'flush' | 'sync-all' }
 ```
 
-Node deterministic-file download and recording option; durability defaults to `sync-all`. Browser, Blob, Writable and file factories do not support recovery. Errors include `RESUME_CONFLICT`, `RESUME_INVALID`, `RESUME_IO_FAILED` and `RESUME_REPLAY_REQUIRED`. See [recording and recovery](/api/adapters#recording-and-recovery).
+Node deterministic-file download and recording option; durability defaults to `sync-all`. Blob, Writable and file factories do not support recovery. Errors include `RESUME_CONFLICT`, `RESUME_INVALID`, `RESUME_IO_FAILED` and `RESUME_REPLAY_REQUIRED`. See [recording and recovery](/api/adapters#recording-and-recovery).
 
 ## HlsDownloaderBrowserRequestOptions
 

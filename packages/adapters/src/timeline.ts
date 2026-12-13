@@ -1,11 +1,12 @@
 import {
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
+  type AdapterCapabilities,
   type HlsTimelineOptions,
   type HlsMultiTimelineOptions,
   type HlsMediaTime,
 } from '@hls-downloader/shared';
-export const timelineProfile = Object.freeze({
+export const timelineProfile: NonNullable<AdapterCapabilities['timeline']> = Object.freeze({
   finite: true,
   ranges: true,
   epochs: true,

@@ -8,6 +8,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- BrowserAdapter can resume finite VOD downloads with `downloadToStorage()`, reopen completed fMP4 files offline and discard tasks with `removeStoredDownload()`. Use `inspect()` to check media and browser storage support.
+- Downloads and recordings support opt-in adaptive concurrency, per-operation rate limits and live window updates through `onDownloadControl`. Progress and reports expose the target window.
+
+### Changed
+
+- Retryable requests honor readable `Retry-After` headers. The attempt limit still includes the first request.
+
+### Fixed
+
+- Streams and recordings now honor the global `maxRetry` setting when the operation omits it.
+
 ## [4.5.0] - 2026-12-13
 
 ### Added

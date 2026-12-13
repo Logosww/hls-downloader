@@ -14,7 +14,7 @@ export type HlsCapabilityQuery = {
     codecs: readonly ('avc' | 'hevc' | 'aac-lc' | 'other')[];
     scheme?: 'none' | 'cenc' | 'cbcs';
   }[];
-  output: 'blob' | 'writable' | 'file-mp4' | 'file-fmp4';
+  output: 'blob' | 'writable' | 'store-fmp4' | 'file-mp4' | 'file-fmp4';
   mode?: 'vod' | 'live' | 'event';
   range?:
     | 'whole-resources'

@@ -26,7 +26,7 @@
     "test:browser:recording": "pnpm run test:recording && node browser/recording-smoke.ts",
     "test:multitrack": "vitest run multitrack.unit.test.ts multitrack.integration.test.ts",
     "test:browser:multitrack": "pnpm run test:multitrack && node browser/multitrack-smoke.ts",
-    "test:engine": "vitest run progress.unit.test.ts probe.integration.test.ts engine.integration.test.ts node-resume.integration.test.ts aac-retry.integration.test.ts",
+    "test:engine": "vitest run scheduling.integration.test.ts scheduling.unit.test.ts retry.unit.test.ts progress.unit.test.ts probe.integration.test.ts engine.integration.test.ts node-resume.integration.test.ts aac-retry.integration.test.ts",
     "test:browser:engine": "node browser/engine-smoke.ts",
     "test:m4": "vitest run m4-recovery.integration.test.ts m4-output.integration.test.ts packed-boundaries.integration.test.ts transcode-selected.integration.test.ts transcode-process.integration.test.ts",
     "test:browser:transcode": "node browser/transcode-smoke.ts",

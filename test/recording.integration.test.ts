@@ -681,7 +681,11 @@ for (const [name, adapter] of [
     try {
       for (const action of ['resume', 'stop'] as const) {
         const samples: import('../packages/shared/src').HlsDownloadProgress[] = [];
+        let control!: import('../packages/shared/src').HlsDownloadControl;
         const s = new HlsDownloader({ adapter }).startRecording({
+          onDownloadControl(c) {
+            control = c;
+          },
           onProgress: (p) => samples.push(p),
           progressIntervalMs: 5,
           url: server.origin + '/master.m3u8',
@@ -689,9 +693,14 @@ for (const [name, adapter] of [
         });
         await s.pause();
         const requests = server.requests.length;
+        const target = await control.setDownloadWindow({ concurrency: 8, bufferBytes: 128 << 20 });
+        expect(target).toMatchObject({ revision: '1', concurrency: 8 });
         await new Promise((r) => setTimeout(r, 50));
         expect(s.state).toBe('paused');
-        expect(samples.at(-1)).toMatchObject({ phase: 'paused', engine: { scope: 'session' } });
+        expect(samples.at(-1)).toMatchObject({
+          phase: 'paused',
+          engine: { scope: 'session', downloadWindow: target },
+        });
         expect(server.requests.length).toBe(requests);
         await s[action]();
         await s.result;

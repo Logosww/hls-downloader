@@ -521,10 +521,19 @@ const download: HlsDownloaderNodeAdapter['download'] = async function (
       HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
       'Use the built-in downloader for request policies or credentials',
     );
-  if (options.resume || options.decryption || options.audio || options.timeline)
+  if (
+    options.resume ||
+    options.decryption ||
+    options.audio ||
+    options.timeline ||
+    options.onDownloadControl ||
+    (options.adaptiveConcurrency ?? globalOptions?.download?.adaptiveConcurrency) ||
+    (options.maxDownloadBytesPerSecond ?? globalOptions?.download?.maxDownloadBytesPerSecond) !==
+      undefined
+  )
     throw new HlsDownloaderError(
       HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
-      'Transcode/aria2 cannot use Engine options',
+      'aria2 cannot use Engine options',
     );
   const { segments } = await resolveToSegments(this, { ...options, url, headers });
   emitAdapterEvent(this, options, HlsDownloaderEvent.SOURCE_PARSED);

@@ -5,12 +5,21 @@ import {
   type HlsOutputControl,
   type HlsOutputFactory,
 } from '@hls-downloader/shared';
+
+type OutputManager = {
+  control: HlsOutputControl;
+  write(chunk: Uint8Array, index: string): Promise<void>;
+  completed: HlsCompletedOutput[];
+  error(cause: unknown): HlsDownloaderError;
+  dispose(reason?: unknown): void;
+};
+
 /** Owns only acquired writers. The engine owns media flush; this host owns close. */
 export function createOutputManager(
   factory: HlsOutputFactory,
   signal: AbortSignal,
   onFailure: () => void,
-) {
+): OutputManager {
   const writers = new Map<string, WritableStreamDefaultWriter<Uint8Array>>();
   const completed: HlsCompletedOutput[] = [];
   const bytes = new Map<string, bigint>();

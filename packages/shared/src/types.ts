@@ -137,6 +137,8 @@ export type AdapterCapabilities = Readonly<{
   subtitleExport?: boolean;
   /** Node plain file downloads with explicit persistent recovery storage. */
   resumableDownload?: boolean;
+  /** Private browser fMP4 storage protocol. Check inspect() for host availability. */
+  browserRecovery?: boolean;
 }>;
 
 export type NodeRequestPolicy = {
@@ -162,12 +164,20 @@ export type HlsDownloaderFetchOptions = {
   signal?: AbortSignal;
 };
 
-export type HlsDownloaderGlobalDownloadOptions = Omit<HlsDownloaderFetchOptions, 'url'> & {
-  concurrency?: number;
-  /** Engine download window budget in bytes; defaults to 64 MiB. */
-  downloadBufferBytes?: number;
-  maxRetry?: number;
+export type HlsDownloadSchedulingOptions = {
+  /** Start with at most four slots and adapt up to the configured concurrency. Off by default. */
+  adaptiveConcurrency?: boolean;
+  /** Aggregate media and MAP response body budget per operation, in bytes per second. */
+  maxDownloadBytesPerSecond?: number;
 };
+
+export type HlsDownloaderGlobalDownloadOptions = HlsDownloadSchedulingOptions &
+  Omit<HlsDownloaderFetchOptions, 'url'> & {
+    concurrency?: number;
+    /** Engine download window budget in bytes; defaults to 64 MiB. */
+    downloadBufferBytes?: number;
+    maxRetry?: number;
+  };
 
 /** Built-in transcode profiles. Explicit codec/format fields override the preset. */
 export type HlsDownloaderTranscodePreset = 'h264' | 'hevc' | 'vp9';
@@ -230,7 +240,9 @@ export type HlsDownloadProgress = {
   engine?: import('./recording').HlsEngineMetrics;
 };
 
-export type HlsDownloaderDownloadOptions = {
+export type HlsDownloaderDownloadOptions = HlsDownloadSchedulingOptions & {
+  /** Called for each engine session, including an automatic AAC repair retry. */
+  onDownloadControl?: (control: import('./recording').HlsDownloadControl) => void;
   /** Sample engine-backed downloads and receive one terminal update. */
   onProgress?: (progress: HlsDownloadProgress) => void;
   /** Sampling interval in milliseconds (default 250). */
@@ -257,6 +269,22 @@ export type HlsDownloaderDownloadOptions = {
 /** fMP4 passthrough only; global transcode settings are not applied. */
 export type HlsDownloaderWritableOptions = HlsDownloaderFetchOptions &
   Omit<HlsDownloaderDownloadOptions, 'transcode'> & { transcode?: never };
+
+export type HlsStorageDownloadOptions = Omit<
+  HlsDownloaderWritableOptions,
+  'timeline' | 'filename' | 'maxBytes'
+> & {
+  /** Stable, non-secret ID scoped to this origin. */
+  taskId: string;
+  mode: 'create' | 'resume';
+  resume?: never;
+  timeline?: never;
+};
+
+export type HlsStorageDownloadResult = HlsDownloaderStreamResult & {
+  file: File;
+  report: import('./multitrack').HlsEngineReport;
+};
 
 export type HlsDownloaderSubtitleOptions = HlsDownloaderFetchOptions & {
   decryption?: HlsDownloaderDownloadOptions['decryption'];
@@ -343,6 +371,10 @@ export interface HlsDownloaderAdapterInternal<
     options: HlsDownloaderWritableOptions & RequestOptions,
     write: (bytes: Uint8Array) => Promise<void>,
   ): Promise<Omit<HlsDownloaderStreamResult, 'operationId'>>;
+  downloadToStorage?(
+    options: HlsStorageDownloadOptions & RequestOptions,
+  ): Promise<Omit<HlsStorageDownloadResult, 'operationId'>>;
+  removeStoredDownload?(taskId: string): Promise<void>;
   downloadSubtitles?(
     options: HlsDownloaderSubtitleOptions & RequestOptions,
   ): Promise<Omit<HlsDownloaderSubtitleResult, 'operationId'>>;

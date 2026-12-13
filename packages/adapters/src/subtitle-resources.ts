@@ -30,7 +30,7 @@ export async function readSubtitleParts(
     const bridge = await factory(
       JSON.stringify({
         ...JSON.parse(request),
-        bridgeVersion: 3,
+        bridgeVersion: 4,
         recording: { vod: true, outputType: 'writable', format: 'fmp4', limits: {}, timeline: {} },
         multitrack: {
           embeddedAudio: 'keep',

@@ -72,6 +72,9 @@ type HlsDownloaderFetchOptions = {
 type HlsDownloaderGlobalDownloadOptions = {
   headers?: Record<string, string>;
   concurrency?: number;
+  downloadBufferBytes?: number;
+  adaptiveConcurrency?: boolean;
+  maxDownloadBytesPerSecond?: number;
   maxRetry?: number;
 };
 ```
@@ -138,6 +141,9 @@ type HlsDownloaderDownloadOptions = {
   maxRetry?: number;
   downloadConcurrency?: number;
   downloadBufferBytes?: number;
+  adaptiveConcurrency?: boolean;
+  maxDownloadBytesPerSecond?: number;
+  onDownloadControl?: (control: HlsDownloadControl) => void;
   transcode?: HlsDownloaderTranscodeOptions;
   signal?: AbortSignal;
 };
@@ -202,6 +208,10 @@ export type HlsDownloaderWritableOptions = HlsDownloaderFetchOptions &
 
 `downloadToWritable()` 专用选项；返回含 `operationId` 的 `HlsDownloaderStreamResult`。`AdapterCapabilities.writableOutput?: boolean` 缺省视为不支持。
 
+### `HlsStorageDownloadOptions` / `HlsStorageDownloadResult`
+
+浏览器 [断点续传](/api/hls-downloader#浏览器断点续传) 要求传入 `url`、稳定的 `taskId`（1–256 个字符）和 `mode: 'create' | 'resume'`。结果包含 `file: File`、`operationId`、`totalSegments` 和 `report: HlsEngineReport`。
+
 ### `NodeAdapterResumeOptions`
 
 ```ts
@@ -209,7 +219,7 @@ import type { NodeAdapterResumeOptions } from '@logosw/hls-downloader/adapters/n
 // { directory: string; durability?: 'flush' | 'sync-all' }
 ```
 
-用于 Node 确定文件路径的下载与录制，durability 默认 `sync-all`。Browser、Blob、Writable 和任意文件工厂不支持恢复。错误包括 `RESUME_CONFLICT`、`RESUME_INVALID`、`RESUME_IO_FAILED` 和 `RESUME_REPLAY_REQUIRED`。参见 [录制与恢复](/api/adapters#录制与恢复)。
+用于 Node 确定文件路径的下载与录制，durability 默认 `sync-all`。Blob、Writable 和任意文件工厂不支持恢复。错误包括 `RESUME_CONFLICT`、`RESUME_INVALID`、`RESUME_IO_FAILED` 和 `RESUME_REPLAY_REQUIRED`。参见 [录制与恢复](/api/adapters#录制与恢复)。
 
 ## HlsDownloaderBrowserRequestOptions
 

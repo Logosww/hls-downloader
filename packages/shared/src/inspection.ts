@@ -140,6 +140,14 @@ export type HlsInspection = {
     output: HlsCapabilityQuery['output'];
     embeddedAudio: 'keep' | 'exclude';
     capability: HlsCapabilityDecision | null;
+    /** Browser storage checks are advisory and independent of the engine decision. */
+    storage?: {
+      available: boolean;
+      reason?: string;
+      quotaBytes?: string;
+      usageBytes?: string;
+    };
+    resumeReason?: string;
     resumeSupported: boolean | null;
     resumeRequirements?: string[];
     transcodeRequired: boolean | null;

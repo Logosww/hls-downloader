@@ -42,6 +42,16 @@ export type RecordingBridgeFactory = ((
   abort: Parameters<KeyedEngine>[4],
   control: (value: string) => Promise<string>,
 ) => Promise<RecordingBridge>) & {
+  portable?: {
+    offline?: {
+      audio: { id: string; metadata: import('@hls-downloader/shared').HlsTrackMetadata }[];
+      descriptors: number;
+    };
+    bind(inputs: import('./selection').PreparedInputs): Promise<void>;
+    archive?: Uint8Array;
+    watchWrite?: (write: Promise<void>) => Promise<void>;
+    store(operation: string, number: string, data: unknown): Promise<unknown>;
+  };
   inspectRecovery?: (directory: string) => Promise<RecoveryInspection>;
 };
 export type RecoveryInspection = { request?: any; journal?: any[]; terminal?: boolean };

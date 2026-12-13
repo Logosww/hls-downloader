@@ -146,3 +146,14 @@ Runs real BrowserAdapter/WASM with AES-128 MAP/rotation, embedded and sidecar-on
 output, slow Writable acknowledgements, subtitle commit frontiers, actual video
 playback, finite export and cancellation during a blocked sidecar write.
 Local JSON evidence: `test-results/subtitle-sidecars-chrome.json`.
+
+## Browser VOD recovery
+
+Run `pnpm test:browser:engine` with Chrome after rebuilding WASM. The recovery
+cases use a fresh shared browser context, actual OPFS and IndexedDB, two tabs,
+and a reload while a media boundary is waiting to publish its checkpoint.
+They compare TS, fMP4, external audio and encrypted MAP output with serial
+Writable baselines, exercise window changes on replay, and retry a failed export
+offline. The suite injects quota and permission errors at browser API boundaries,
+delays a close across cancellation and corrupts a checkpoint and a sealed file.
+It does not fill the machine's disk or simulate power loss.

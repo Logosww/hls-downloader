@@ -7,6 +7,7 @@ import { BrowserAdapter } from '../packages/adapters/src/browser/index';
 import type { HlsDownloadProgress } from '@hls-downloader/shared';
 import { startFixtureServer, sendBytes, sendText } from './fixtures/http-server';
 import { encryptedRoutes, key, sequence } from './fixtures/encrypted';
+import { canonicalMp4 } from './fixtures/mp4';
 import {
   multiTrackRoutes,
   multiTrackSelection,
@@ -70,7 +71,7 @@ for (const adapter of [NodeAdapter, BrowserAdapter]) {
           receivedBytes: String(first.length + second.length),
           committedBytes: String(first.length + second.length),
         });
-        return Buffer.concat(chunks);
+        return canonicalMp4(Buffer.concat(chunks));
       };
       const baseline = await download();
       onEvent.mockClear();

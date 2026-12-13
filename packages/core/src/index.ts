@@ -41,6 +41,8 @@ import type {
   HlsDownloaderSubtitleOptions,
   HlsDownloaderSubtitleResult,
   HlsDownloaderWritableOptions,
+  HlsStorageDownloadOptions,
+  HlsStorageDownloadResult,
   HlsDownloaderTranscodeOptions,
   HlsDownloaderEventPayload,
 } from '@hls-downloader/shared';
@@ -373,6 +375,61 @@ export class HlsDownloader<T extends HlsDownloaderAdapter> {
       context.emit?.(HlsDownloaderEvent.ERROR, { error });
       throw error;
     }
+  }
+  /** Create or reopen a private browser VOD task. Returns a verified fMP4 file. */
+  async downloadToStorage(
+    this: 'browserRequest' extends keyof HlsDownloaderConfigFactory<T>['requestOptions']
+      ? HlsDownloader<T>
+      : never,
+    options: HlsStorageDownloadOptions & HlsDownloaderConfigFactory<T>['requestOptions'],
+  ): Promise<HlsStorageDownloadResult> {
+    if (!globalThis.isSecureContext && !globalThis.crypto?.randomUUID)
+      throw new HlsDownloaderError(
+        HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
+        'Secure context required',
+        { reason: 'SecureContextRequired' },
+      );
+    const operationId = options.operationId ?? globalThis.crypto.randomUUID();
+    const snapshot = this.#snapshotRequestOptions({
+      ...options,
+      operationId,
+      variant: structuredClone(options.variant),
+    });
+    const context = this.#createOperationContext(
+      operationId,
+      createProgress(operationId, snapshot),
+    );
+    try {
+      if (!this.#adapter.downloadToStorage)
+        throw new HlsDownloaderError(
+          HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
+          'Browser storage unavailable',
+        );
+      await this.init();
+      const result = await this.#adapter.downloadToStorage(injectContext(snapshot, context));
+      context.emit?.(HlsDownloaderEvent.READY_FOR_DOWNLOAD);
+      context.progress?.finish();
+      return { ...result, operationId };
+    } catch (cause) {
+      const error = normalizeHlsError(cause, HlsDownloaderErrorCode.RESUME_IO_FAILED);
+      context.progress?.finish(error);
+      context.emit?.(HlsDownloaderEvent.ERROR, { error });
+      throw error;
+    }
+  }
+  /** Discard a private task after export or explicit abandonment. */
+  async removeStoredDownload(
+    this: 'browserRequest' extends keyof HlsDownloaderConfigFactory<T>['requestOptions']
+      ? HlsDownloader<T>
+      : never,
+    taskId: string,
+  ): Promise<void> {
+    if (!this.#adapter.removeStoredDownload)
+      throw new HlsDownloaderError(
+        HlsDownloaderErrorCode.UNSUPPORTED_OUTPUT,
+        'Browser storage unavailable',
+      );
+    await this.#adapter.removeStoredDownload(taskId);
   }
   /** Write fMP4 with backpressure. Owns the writer until close, failure or cancellation. */
   async downloadToWritable(

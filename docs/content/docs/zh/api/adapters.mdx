@@ -147,12 +147,13 @@ Node 封面提取在运行时具备视频解码和 Canvas API 时优先尝试 Me
 | `alternateAudio`    | true    | true |
 | `subtitleExport`    | true    | true |
 | `resumableDownload` | false   | true |
+| `browserRecovery` | true | — |
 
 使用 `downloadToWritable()` 获得有界媒体缓冲与异步写入目标。现有回调流式接口行为不变。
 
 ## 统一 Engine 输出
 
-所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.5.0`，保留现有方法名。
+所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.6.0`，保留现有方法名。
 FFmpeg/WebCodecs 仍负责独立的转码路径。有限下载要求每个选定输入均有 ENDLIST；
 `startRecording()` 和 `startMultiTrackRecording()` 支持 Live/EVENT 清单刷新。
 
@@ -287,6 +288,8 @@ Writable/工厂不能恢复。保留已有的无关文件。首个输出使用�
 
 ## 录制与恢复
 
+BrowserAdapter 通过 `downloadToStorage()` 支持有限点播的 [浏览器断点续传](/api/hls-downloader#浏览器断点续传)，输出单个 fMP4。`resumableDownload` 表示 Node 文件恢复选项。
+
 录制句柄提供 `result`、`stop()`、`cancel()`、VOD `pause()` / `resume()`、
 `endInput(id)` 和 `restartInput(id, { generation, url? })`。
 stop 排空已接受工作，cancel 中止；各输入独立结束和重启。Live/EVENT 不支持暂停。
@@ -307,7 +310,7 @@ const recording = node.startRecording({
 
 `durability` 为 `flush | sync-all`，默认 `sync-all`；flush 不承诺掉电持久性。
 每个任务使用独占目录。schema-1 任务返回 `RESUME_INVALID` 并保留现场，不迁移、不清空。
-Browser、Blob、借用 Writable 和任意文件工厂不支持恢复，Engine 恢复不能与转码或 aria2 组合。
+Blob、借用 Writable 和任意文件工厂不支持恢复，Engine 恢复不能与转码或 aria2 组合。
 
 修改已有输出前校验配置、输入/资源身份、稳定密钥版本、已提交前缀及完成分片。
 配置、身份或版本冲突返回 `RESUME_CONFLICT`，损坏/旧格式返回 `RESUME_INVALID`，
@@ -353,7 +356,7 @@ console.log(decision.rejections, decision.requirements);
 ```
 
 查询仅依据声明的容器、编码、加密、输出、播放目标和恢复条件，不请求媒体，也不代替运行时验证。
-`output` 支持 `blob`、`writable`、`file-mp4`、`file-fmp4`；可补充 `mode`、`range`、
+`output` 支持 `blob`、`writable`、`store-fmp4`、`file-mp4`、`file-fmp4`；可补充 `mode`、`range`、
 `embeddedAudio`、`subtitles`、`decodeGaps`、`maxBytes`、`resume`、`experimentalGcm`。
 容器支持不等于特定浏览器/播放器可播放。公开错误保留 input、generation、epoch、track、
 sample 等可用结构化上下文，不包含密钥和请求凭证。
@@ -412,6 +415,8 @@ await downloader.download({
 ### 媒体并发下载
 
 所有 Engine 下载、流式输出、多轨及录制方法均支持 `downloadConcurrency` 和 `downloadBufferBytes`。单次调用优先于 `globalOptions.download.concurrency` 和 `globalOptions.download.downloadBufferBytes`，默认并发数为 4、缓冲预算为 64 MiB；并发数设为 1 时串行读取。
+
+两端的这些入口均支持 `adaptiveConcurrency`、`maxDownloadBytesPerSecond` 和会话级 `onDownloadControl`。Node 的 aria2 路径不支持这些调度选项。
 
 字节预算用于正在下载及已完成但尚未消费的媒体下载预留，不是输出文件大小或进程总内存限制。每次读取按声明的 byte-range 长度或 `decryption.limits.resourceBytes`（默认 16 MiB）预留，预算不足时实际并发会降低。两个选项均须为正安全整数；并发大于 1 时，预算至少应容纳一个最大资源。无效配置以 `RESOURCE_LIMIT_EXCEEDED` 拒绝。
 

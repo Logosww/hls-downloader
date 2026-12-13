@@ -38,6 +38,7 @@ export async function readResource(
     checkSignal(signal);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let retryable = true;
+    let retryAfter: string | null = null;
     try {
       const requestHeaders = new Headers(headers);
       const range = resource.range;
@@ -51,6 +52,7 @@ export async function readResource(
       reader = response.body?.getReader();
       if (!response.ok) {
         retryable = isRetryableStatus(response.status);
+        retryAfter = response.headers.get('retry-after');
         throw new HlsDownloaderError(code, `Request failed (${response.status})`, {
           url: resource.url,
           status: response.status,
@@ -137,7 +139,7 @@ export async function readResource(
         }
       }
     }
-    await waitForRetry(attempt, signal);
+    await waitForRetry(attempt, signal, undefined, retryAfter);
   }
 }
 

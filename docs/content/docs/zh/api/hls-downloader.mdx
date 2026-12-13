@@ -359,6 +359,62 @@ console.log(result.plan.capability, result.transport);
 - 宿主默认限制为 `maxRequests: 32`、`maxReceivedBytes: 67108864`、`timeoutMs: 30000`。`transport` 统计请求次数、重试和实际读取的响应体字节，包括清单、内置 HTTP 取钥以及 Range 回退的完整响应。Node 逐跳统计重定向。浏览器内部重定向和自定义密钥解析器内部发出的请求无法单独统计。
 - 宿主超出预算时抛出 `RESOURCE_LIMIT_EXCEEDED`，`reason` 指明触发的限制。取消时抛出 `ABORTED`。读取失败、媒体损坏和认证失败均抛出类型化错误。引擎错误的 `probeFailure` 包含阶段、分片位置和错误类别。
 
+## 浏览器断点续传
+
+在安全上下文中使用 `downloadToStorage()`。应用需保存任务 ID 和选轨参数。首次显式新建任务，刷新或中断后使用相同参数和 `mode: 'resume'` 继续。
+
+```ts
+const task = { url, taskId: 'lesson-42' };
+const { plan } = await browser.inspect({ url, resume: true, probe: 'minimal' });
+if (plan.resumeSupported === true) {
+  const { file } = await browser.downloadToStorage({ ...task, mode: 'create' });
+  console.log(file.size);
+}
+```
+
+恢复下载或重新导出已完成任务时，由应用另行获取目标写入流。导出成功后再清理任务。
+
+```ts
+const { file } = await browser.downloadToStorage({ ...task, mode: 'resume' });
+await file.stream().pipeTo(destination);
+await browser.removeStoredDownload(task.taskId);
+```
+
+- 浏览器预检传入 `resume: true` 时默认选择 `output: 'store-fmp4'`。显式指定 Blob 或 Writable 仍不支持续传。`plan.capability` 表示引擎能力，`plan.storage` 检查 OPFS、IndexedDB 和 Web Locks，在可用时以十进制字节串返回当前源的用量和配额估算。预检不预留空间，也无法保证实际权限。可通过 `resumeReason` 查看拒绝原因或缺少的证据。探测证据不足时，`resumeSupported` 可能是 `null`。
+- 仅支持已结束的完整 VOD，输入为 MPEG-TS 或 fMP4 中的 AVC、AAC-LC，可保留内嵌轨道或用 `audio` 选择一路外置 AAC。整资源 AES-128（含加密 MAP）要求 `decryption.keyResolver` 返回稳定且非空的 `version`。预检加密内容还需设置 `allowKeyResolution: true`。不支持直播、EVENT、缺片、字节范围、裁剪、AAC 修复、字幕、分卷、转码或经典 MP4。
+- 复用相同的入口 URL、清晰度和音轨选择。进入收尾阶段前，所选媒体清单的地址和文本也须保持一致。可通过请求头或传输层更新凭据。私有媒体之外仅保存摘要、显示元数据和引擎检查点，请勿在轨道标签中放入敏感信息。恢复时校验待重放资源和整个已提交输出前缀，不会重新下载所有历史分片。恢复时可以调整调度参数。
+- `create` 拒绝覆盖现有数据，`resume` 在检查点缺失时拒绝恢复。用 `signal` 取消后，等待操作结束再重开。只有已确认的检查点可用于恢复。浏览器写入完成不保证断电安全，站点数据也可能被清理。收尾中和已完成的任务可离线校验并重新打开。返回的 `File` 依赖私有存储，所有读取结束后再清理。
+- `RESUME_CONFLICT` 表示标签页争用、选轨或密钥版本冲突；`RESUME_INVALID` 表示数据缺失或损坏。遇到 `RESUME_IO_FAILED` 时检查 `phase` 和 `reason`，例如 `Quota` 或 `PermissionDenied`，恢复空间或权限后再重开。要放弃未完成或损坏的任务，显式调用 `removeStoredDownload(taskId)`。浏览器与 Node 的恢复数据不能互换。
+
+## 运行时下载调度
+
+引擎下载、流式输出、多轨导出和录制默认使用固定窗口。可在单次调用或实例的 `download` 配置中设置 `adaptiveConcurrency` 和 `maxDownloadBytesPerSecond`，单次调用优先。转码任务仅在下载阶段应用这些配置。独立探测与 aria2 使用各自的传输路径。
+
+```ts
+await downloader.download({
+  url,
+  adaptiveConcurrency: true,
+  downloadConcurrency: 4,
+  downloadBufferBytes: 64 * 1024 * 1024,
+  maxDownloadBytesPerSecond: 2 * 1024 * 1024,
+  onProgress({ engine }) {
+    console.log(engine?.downloadWindow, engine?.downloads);
+  },
+});
+```
+
+- **自适应并发**从最多四个槽位起步，上限为 `downloadConcurrency`。遇到 HTTP 429、503 或连续超时会降低目标。反复限流或可读取的 `Retry-After` 会推迟下一次扩容。吞吐稳定且窗口用满时，每次增加一个槽位。写入阻塞会临时收紧预取，保留对网络容量的估计。字节预算始终生效。已知服务端并发上限时，可将 `downloadConcurrency` 设为该值，避免超出上限试探。
+- **单任务限速**接受正安全整数，单位为字节每秒。选中的媒体轨道共享额度，计入 MAP、重试和 Range 请求返回的完整响应体。读取器按数据块控制节奏，短时间内可能出现突发流量。清单、密钥、字幕和缓存命中不计入。
+- **重试**保留原来的可重试范围，在已有退避与可读取的 `Retry-After` 之间取更长的等待时间。支持秒数和 HTTP 日期。跨域时服务器可能需要通过 CORS 暴露该响应头。`maxRetry` 包含首次请求。取消可打断退避和限速等待。
+
+传入 `onDownloadControl(control)` 可保存当前引擎会话的控制句柄，无需开启进度采样。调用 `await control.metrics()` 查询快照，或通过 `await control.setDownloadWindow({ concurrency: 2, bufferBytes: 33554432 })` 同时替换两个目标。手动更新成功后，本次会话停止自动调参。AAC 修复重试会提供新句柄。使用过期句柄会收到 `reason: 'Closed'`。
+
+并发数须为正的 32 位无符号整数。字节预算须为正安全整数，并发数大于 1 时至少覆盖一个 `decryption.limits.resourceBytes`（默认 16 MiB）。非法更新以 `RESOURCE_LIMIT_EXCEEDED` 拒绝，原目标保持不变，下载继续。
+
+并行下载时，即使已有请求都在等待响应，提高并发上限或字节预算也可以启动新的读取。待下载分片需要同时满足空闲槽位和剩余字节预算要求。更新成功表示目标已生效，调用不会等待新请求发出，也不会解除暂停或写入背压。
+
+更新返回值、`engine.downloadWindow` 和 `report.downloadWindow` 包含 `concurrency`、十进制字符串 `bufferBytes` 和 `revision`，以及 `overTarget`。每个会话的修订号从零开始，仅在目标发生变化时递增。缩容后已有工作按序消费，槽位数或预留字节仍超过新目标时 `overTarget` 为真。转入串行后保留历史峰值。
+
 ## 下载进度
 
 在单次下载、流式输出、多轨导出或录制时传入 `onProgress` 即可启用采样。默认关闭。`progressIntervalMs` 接受不超过 2147483647 的正整数，默认 250 毫秒。原有 `onEvent` 分片计数保持不变。
@@ -381,11 +437,11 @@ console.log(result.report?.downloads.peakBufferedBytes);
 - `downloadedBytes` 统计通过校验后按序消费的媒体，`committedBytes` 统计逻辑提交的媒体。两者均按解密前选中范围的长度计算，初始化资源单列为 `mapBytes`。操作汇总会去除 AAC 自动修复时重复消费的缓存前缀。
 - `speed` 在采样达到 250 毫秒后给出近期按序消费速度，单位为字节/秒。仅当完整有限下载无需恢复，且所有媒体分片都声明字节范围时，才提供 `estimatedTotalBytes`。总量已知且速度为正时，`eta` 估算剩余下载秒数。
 - `engine` 是可选的会话快照。`engine.inputs[]`、录制进度事件和 `report.inputs[]` 均提供上述三项输入字节数。恢复时输入字节从本次会话重新统计，分片数和输出量可能包含历史数据。`engine.bytesWritten` 是引擎输出的绝对值，MP4 收尾时可能修正。转码时该值对应中间文件或 Blob。
-- `engine.downloads` 提供共享预取窗口的在途和就绪槽位数（`inFlight`、`ready`）、预留字节、就绪缓冲字节及峰值（`reservedBytes`、`bufferedBytes`、`peakBufferedBytes`）。引擎槽位与 HTTP 请求独立计数。串行模式窗口各项均为零。即使未启用采样，窗口释放后 `report.downloads` 仍保留峰值。
+- `engine.downloads` 提供共享预取窗口的在途和就绪槽位数（`inFlight`、`ready`）、预留字节、就绪缓冲字节及峰值（`reservedBytes`、`bufferedBytes`、`peakBufferedBytes`）。引擎槽位与 HTTP 请求独立计数。始终串行的会话中，窗口各项均为零。即使未启用采样，窗口释放后 `report.downloads` 仍保留峰值。
 
 ## 统一 Engine 输出
 
-所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.5.0`，保留现有方法名。
+所有 HLS 下载、流式输出、时间线及录制入口统一使用 `hls-engine 1.6.0`，保留现有方法名。
 FFmpeg/WebCodecs 仍负责独立的转码路径。有限下载要求每个选定输入均有 ENDLIST；
 `startRecording()` 和 `startMultiTrackRecording()` 支持 Live/EVENT 清单刷新。
 
@@ -490,7 +546,7 @@ const recording = node.startRecording({
 
 `durability` 为 `flush | sync-all`，默认 `sync-all`；flush 不承诺掉电持久性。
 每个任务使用独占目录。schema-1 任务返回 `RESUME_INVALID` 并保留现场，不迁移、不清空。
-Browser、Blob、借用 Writable 和任意文件工厂不支持恢复，Engine 恢复不能与转码或 aria2 组合。
+Blob、借用 Writable 和任意文件工厂不支持恢复，Engine 恢复不能与转码或 aria2 组合。
 
 修改已有输出前校验配置、输入/资源身份、稳定密钥版本、已提交前缀及完成分片。
 配置、身份或版本冲突返回 `RESUME_CONFLICT`，损坏/旧格式返回 `RESUME_INVALID`，
@@ -536,7 +592,7 @@ console.log(decision.rejections, decision.requirements);
 ```
 
 查询仅依据声明的容器、编码、加密、输出、播放目标和恢复条件，不请求媒体，也不代替运行时验证。
-`output` 支持 `blob`、`writable`、`file-mp4`、`file-fmp4`；可补充 `mode`、`range`、
+`output` 支持 `blob`、`writable`、`store-fmp4`、`file-mp4`、`file-fmp4`；可补充 `mode`、`range`、
 `embeddedAudio`、`subtitles`、`decodeGaps`、`maxBytes`、`resume`、`experimentalGcm`。
 容器支持不等于特定浏览器/播放器可播放。公开错误保留 input、generation、epoch、track、
 sample 等可用结构化上下文，不包含密钥和请求凭证。

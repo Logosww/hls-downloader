@@ -5,6 +5,7 @@ import {
   type HlsDownloaderAdapterInternal,
   type HlsDownloaderSubtitleOutputsOptions,
   type HlsDownloaderBrowserOperationOptions,
+  type HlsSidecar,
 } from '@hls-downloader/shared';
 import { readManifest, resolveMedia } from './renditions';
 import { readSubtitleParts } from './subtitle-resources';
@@ -15,7 +16,7 @@ export async function exportTimelineSubtitles(
   options: HlsDownloaderSubtitleOutputsOptions &
     HlsDownloaderBrowserOperationOptions & { signal: AbortSignal },
   factory: RecordingBridgeFactory,
-) {
+): Promise<{ outputs: HlsSidecar[]; totalSegments: number }> {
   const media = await resolveMedia({ ...options, timeline: {} }, false, true);
   const rendition = media.subtitles.find(
     (r) => r.groupId === options.subtitle.groupId && r.name === options.subtitle.name,

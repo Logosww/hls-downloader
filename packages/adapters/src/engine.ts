@@ -4,13 +4,11 @@ import {
   HlsDownloaderError,
   HlsDownloaderErrorCode as Code,
   type HlsDownloaderAdapterInternal,
-  type HlsRecordingOutput,
-  type HlsMultiTrackOptions,
   type HlsRecordingHost,
   type HlsEngineReport,
   type HlsOutputControl,
 } from '@hls-downloader/shared';
-import { runMultiTrack } from './multitrack';
+import { runMultiTrack, type EngineOptions } from './multitrack';
 import type { RecordingBridgeFactory } from './recording';
 import { withOperation } from './operation';
 import { validateTimeline } from './timeline';
@@ -20,7 +18,7 @@ import type { RequestOptions } from './renditions';
 export async function finiteEngine(
   adapter: HlsDownloaderAdapterInternal,
   options: RequestOptions & { resume?: import('@hls-downloader/shared').HlsResumeOptions },
-  output: HlsRecordingOutput,
+  output: EngineOptions['output'],
   factory: RecordingBridgeFactory,
   write: (bytes: Uint8Array, index: string) => Promise<void> = async () => {},
   control?: HlsOutputControl,
@@ -71,8 +69,9 @@ export async function finiteEngine(
           samples: timeline.limits.samples,
           queuedDescriptors: timeline.limits.resources,
         },
-        missingSegments:
-          timeline && 'changePolicy' in timeline && timeline.changePolicy === 'split'
+        missingSegments: factory.portable
+          ? 'fail'
+          : timeline && 'changePolicy' in timeline && timeline.changePolicy === 'split'
             ? 'split'
             : 'skip',
         embeddedAudio: options.audio ? 'exclude' : 'keep',
@@ -86,7 +85,7 @@ export async function finiteEngine(
           tailDuration: timeline.tailDuration,
           anchors: timeline.epochAnchors?.map((a) => ({ ...a, generation: '0' })),
         },
-      } as HlsMultiTrackOptions & RequestOptions;
+      } as EngineOptions & RequestOptions;
       const { report } = await runMultiTrack(adapter, config, host, factory, true, true);
 
       return {
